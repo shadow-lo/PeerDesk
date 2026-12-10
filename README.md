@@ -41,16 +41,16 @@ Type the other side's ID, they approve, you're connected. No company server in b
     <td><img src="docs/screenshots/settings.png" alt="Settings" /></td>
   </tr>
   <tr>
-    <td><b>While sharing.</b> Change permissions any time; whatever you switch off stops at once.</td>
-    <td><b>Settings.</b> Device name, start with Windows, run in the background, unattended access, ID renewal, restricted request mode, IP hiding, your own relay server, video/audio and download folder.</td>
+    <td><b>While sharing.</b> The home screen shows who is connected; permissions live on the bar at the top of the screen, and whatever you switch off there stops at once.</td>
+    <td><b>Settings.</b> Device name, interface language (Turkish or English), start with Windows, run in the background, unattended access, ID renewal, restricted request mode, IP hiding, your own relay server, video/audio and download folder.</td>
   </tr>
 </table>
 
-Once a connection is accepted, the window turns into a small always-on-top bar at the top of the screen:
+Once a connection is accepted, a small always-on-top bar appears at the top of the screen:
 
 <p align="center"><img src="docs/screenshots/host-bar.png" alt="Control bar on the shared computer" width="440" /></p>
 
-> The app's interface is in Turkish. The desktop in the viewing screenshot is illustrative.
+> The app speaks English and Turkish. The desktop in the viewing screenshot is illustrative.
 
 ## Features
 
