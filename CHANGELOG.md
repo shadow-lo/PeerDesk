@@ -6,6 +6,14 @@ başlasın. İngilizce arayüz ve GitHub sürüm sayfaları İngilizce notları
 CHANGELOG.en.md'den alır; iki dosyayı birlikte güncelle (aynı sürümler, aynı
 sayıda madde; bir test bunu denetler).
 
+## 0.7.0
+
+- Arayüz artık İngilizce de olabilir: Ayarlar > Cihaz > Dil'den Otomatik, Türkçe ya da English seçebilirsin; Otomatik, Windows Türkçeyse Türkçe, değilse İngilizce açar.
+- Tepsi menüsü, bağlantı çubuğu, güncelleme pencereleri ve kurulum programı da İngilizce olabiliyor.
+- Bilgisayarına başka bir uzak masaüstü programıyla bağlıyken ya da tuş değiştirme programı kullanırken de Windows tuşu ve kısayolları karşı bilgisayara gider.
+
+Dil desteği için LostPersona0731'e teşekkürler.
+
 ## 0.6.2
 
 - Windows tuşu ve kısayolları artık bağlandığın bilgisayarda çalışır: Win, Win+ok tuşları (pencereyi diğer ekrana taşımak dahil), Win+D, Alt+Tab, Ctrl+Esc gibi tuşlar senin bilgisayarında değil karşıda açılır.

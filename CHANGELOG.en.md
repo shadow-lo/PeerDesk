@@ -5,6 +5,14 @@ it speaks English; CHANGELOG.md has the Turkish ones. Keep both files in step:
 same versions, same items (a test checks the count), one sentence per item,
 starting with `- `.
 
+## 0.7.0
+
+- The interface can now be in English: pick Automatic, Türkçe or English under Settings > Device > Language; Automatic uses Turkish when Windows is in Turkish and English otherwise.
+- The tray menu, the connection bar, the update windows and the installer speak English too.
+- The Windows key and its shortcuts reach the other computer even when you use your own computer through another remote desktop tool or run key remapping software.
+
+Thanks to LostPersona0731 for the language support.
+
 ## 0.6.2
 
 - The Windows key and its shortcuts now work on the computer you control: Win, Win+arrow keys (including moving a window to another screen), Win+D, Alt+Tab, Ctrl+Esc and the like act over there instead of on your own computer.
