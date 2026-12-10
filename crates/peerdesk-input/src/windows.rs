@@ -113,6 +113,12 @@ pub fn monitor_rect(index: usize) -> Result<MonitorRect> {
     })
 }
 
+/// Tag on every event this crate injects (`dwExtraInfo`), so our own hooks
+/// can tell it apart from keys injected by other software. Keys can arrive
+/// marked as injected even when a person types them: through another remote
+/// desktop tool, an on-screen keyboard or key remapping software.
+const OUR_INPUT: usize = 0x5044_4B31; // "PDK1"
+
 /// How long the local mouse and keyboard must be idle before remote input resumes.
 pub const LOCAL_PRIORITY: Duration = Duration::from_millis(1500);
 
@@ -276,8 +282,10 @@ impl GrabState {
 
 /// Viewer side: while the viewer window is in front, the system shortcuts
 /// [`grab_key`] names go to the other computer instead of this one, the way
-/// a remote desktop is expected to behave. Only keys typed by the person here
-/// count, never injected ones. Stops when dropped; one at a time.
+/// a remote desktop is expected to behave. Keys injected by PeerDesk itself
+/// never count; keys injected by other software do, since that is how keys
+/// arrive when this computer is itself used remotely. Stops when dropped;
+/// one at a time.
 ///
 /// Run it in a process that owns no window: Windows hands a low-level hook
 /// no keys at all while a window of the hook's own process is in front,
@@ -300,7 +308,7 @@ impl KeyGrab {
             if code == HC_ACTION as i32 {
                 // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
                 let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-                if info.flags.0 & LLKHF_INJECTED.0 == 0 {
+                if info.dwExtraInfo != OUR_INPUT {
                     let target = GRAB_WINDOW.load(Ordering::Relaxed);
                     // SAFETY: plain queries about the window in front.
                     let active = target != 0
@@ -593,7 +601,7 @@ fn mouse(dx: i32, dy: i32, data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
                 mouseData: data,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: OUR_INPUT,
             },
         },
     }
@@ -631,7 +639,7 @@ fn key(scancode: u16, extended: bool, down: bool) -> INPUT {
                 wScan: scancode,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: OUR_INPUT,
             },
         },
     }
