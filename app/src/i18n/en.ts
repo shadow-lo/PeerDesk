@@ -43,6 +43,9 @@ export const en = {
   "net.backOnline": "You're back online.",
   "net.stillOffline": "Still offline. Check your internet connection.",
   "net.startFailed": "Couldn't start the network: {e}",
+  "net.portBusyShort": "Port in use",
+  "net.portBusy":
+    "Port {port} can't be used: another program may be using it, so PeerDesk can't take connections. Choose another port in Settings > Security, or set it back to automatic.",
 
   // ----- Own ID -----
   "id.copy": "Copy ID",
@@ -226,6 +229,15 @@ export const en = {
   "set.relay": "Your own server",
   "set.relayHint": "If left empty, free public servers are used.",
   "set.relayPlaceholder": "https://relay.example.com",
+  "set.port": "Connection port",
+  "set.portHint":
+    "The UDP port direct connections arrive on. If left empty, a free one is picked on every start. To forward it on your router or allow it in a firewall, enter a fixed port between 1024 and 65535.",
+  "set.portAuto": "Automatic",
+  "set.portCurrent": "Port in use now: {port}",
+  "set.portPrivate": "Not used while your IP address is hidden: the connection always goes through a server.",
+  "set.portBusy":
+    "Port {port} can't be used: another program may be using it, so PeerDesk can't take connections right now. Choose another port or empty the box.",
+  "set.portInvalid": "The port must be between 1024 and 65535. Leave the box empty for automatic.",
   "set.mediaSub": "Applies while you're viewing another device.",
   "set.gpu": "Encode on the graphics card",
   "set.gpuHint": 
@@ -247,6 +259,17 @@ export const en = {
   "set.updateReady": "PeerDesk {v} downloaded",
   "set.updateReadyHint": "It installs by itself at a moment you're not using PeerDesk.",
   "set.updateNow": "Install now",
+  "set.checkUpdates": "Check for updates",
+  "set.checkUpdatesHint": "See right away whether a new version is out.",
+  "set.checkNow": "Check",
+  "set.checking": "Checking…",
+  "set.upToDate": "PeerDesk is up to date: {v} is the latest version.",
+  "set.updateFound": "PeerDesk {v} is out.",
+  "set.updateFoundAuto":
+    "PeerDesk {v} is out. It downloads in the background and installs at a moment you're not using PeerDesk.",
+  "set.updateWaiting": "PeerDesk {v} is already downloaded. Press Install now to install it right away.",
+  "set.checkFailed": "Couldn't check: {e}",
+  "set.noAnswer": "the server didn't answer",
 
   // ----- Device name dialog -----
   "name.title": "Give this device a name",
@@ -300,6 +323,7 @@ export const en = {
   "sess.stopNotPermitted": "no permission to see the screen",
   "sess.stopStartFailed": "screen sharing didn't start on the other side",
   "sess.stopFailed": "screen sharing broke off on the other side",
+  "sess.local": "local network",
   "sess.direct": "direct",
   "sess.relay": "relay",
   "sess.cpuEncoding": "CPU encoding",

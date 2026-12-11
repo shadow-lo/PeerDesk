@@ -72,6 +72,7 @@ Dosya aktarımı aynı oturum uç noktasında `iroh-blobs` ALPN'i ile çalışı
 
 - n0'ın ücretsiz public relay ve discovery sunucuları. İçeriği göremezler, sadece meta veri (IP, Node ID, zaman).
 - Kendi relay: Ayarlar → Ağ → özel relay adresi (`iroh-relay`). Kod değişmez.
+- Bağlantı portu: Ayarlar → Güvenlik → Ağ → Bağlantı portu (CLI: `--port`). Boşken oturum uç noktası her açılışta rastgele boş bir UDP portu alır. Sabit port (1024–65535) IPv4'te ve olabiliyorsa IPv6'da açılır; modemde yönlendirmek ya da güvenlik duvarına kural yazmak için. Port doluysa PeerDesk çevrimdışı kalır ve nedenini ana ekrandaki durum düğmesinde ve port satırının altında yazar (`PortInUse` → `node-error` olayı / `node_error` komutu). Az önce kapanan kendi düğümümüz portu bir an daha tutar, bu yüzden bağlamadan önce 2 sn beklenir. Ağ aynı anda tek kez başlatılır (`Core::starting`); yoksa art arda kaydedilen iki ayar aynı port için yarışır. Kapının portu yoktur (sadece relay); gizli modda port kullanılmaz.
 - n0 relay'leri yavaş (testte ~1 Mbit/s): relay üzerinden görüntü düşük kalitede akar.
 
 ### Bağlantı sırası
@@ -82,6 +83,8 @@ Dosya aktarımı aynı oturum uç noktasında `iroh-blobs` ALPN'i ile çalışı
 4. Relay
 
 İki taraf da CGNAT / symmetric NAT arkasındaysa ve IPv6 yoksa relay zorunludur.
+
+İzleme ekranındaki bağlantı bilgisi o an seçili yolu yazar: **yerel ağ** (doğrudan; karşının adresi özel, link-local ya da loopback, veya genel IPv6 ama bizimle aynı /64'te), **doğrudan** (internet üzerinden) ya da **röle**. Karar `Session::path()` içinde (`is_local_path`); CGNAT adresleri (100.64.0.0/10) yerel sayılmaz.
 
 ---
 
@@ -265,6 +268,7 @@ cargo build --release -p peerdesk-cli                   # target/release/peerdes
 - `tauri-plugin-updater` + `tauri-plugin-process`. Uç nokta: `https://github.com/shadow-lo/PeerDesk/releases/latest/download/latest.json` (repo herkese açık; sürümler bu reponun GitHub Releases'inde).
 - **Otomatik güncelleme** (Ayarlar → Hakkında, varsayılan açık; `app/src-tauri/src/autoupdate.rs`): açılıştan 1 dk sonra ve 6 saatte bir bakar, yeni sürümü arka planda indirir (bağlantı sürerken beklemeye alır; imzayı eklenti doğrular). Uygulama kullanılmıyorken kurar: bağlantı ve bekleyen istek yok, pencere kapalı (tepside) ya da küçültülmüş, ya da 10 dk'dır klavye/fare kullanılmamış. Kurulum sessiz (NSIS `/S`); uygulama yeniden açılınca pencere eski hâline döner (`%APPDATA%\PeerDesk\update-note.json`), Yenilikler penceresi "kendini güncelledi" diyerek pencere açılınca görünür. Ana pencere gizli oluşturulur (`tauri.conf.json` `visible: false`) ve açılışta tek yerde yerleştirilir (`lib.rs`): normalde gösterilir, girişte tepside ya da küçültülmüş, güncellemeden sonra eski hâliyle; tepside açılırken ekranda bir an belirmez, küçültülmüşse odağı almadan görev çubuğuna gelir. Hakkında'da "indirildi" satırı ve "Şimdi kur"; çıkışta (tepsi → Çık) indirilmiş güncelleme yeniden açmadan kurulur. Geliştirme sürümü ve `PEERDESK_INSTANCE` kopyaları kendini güncellemez.
 - Kapalıyken (ve geliştirme/test kopyalarında) eskisi gibi: açılışta kontrol eder (`app/src/update.ts`), bağlantı yokken tek tıkla kurar (NSIS passive) ve yeniden açılır.
+- **Güncellemeleri kontrol et** (Ayarlar → Hakkında): sonraki bakışı beklemeden hemen bakar. Otomatik güncelleme açıksa `check_update` sorar; yeni sürüm varsa arka plandaki döngüyü uyandırır ve sürüm her zamanki gibi iner ve kurulur. Kapalıysa (ve geliştirme/test kopyalarında) açılıştaki "Güncelleme geldi" sorusu hemen, Ayarlar'ın üstünde açılır (`update.ts` `checkNow`; açılışta bekleyen aynı soru bir daha gelmez). Sonuç düğmenin altında yazar: güncel, yeni sürüm çıkmış, zaten indirildi ya da kontrol edilemedi (30 sn'de yanıt yoksa da).
 - Yayın: `v*` etiketi gönderilince `.github/workflows/release.yml` (tauri-action) derler, imzalar, bu reponun Releases'ine yükler. Repo gizli değeri: `TAURI_SIGNING_PRIVATE_KEY` (yükleme için yerleşik `GITHUB_TOKEN` yeter). İndirme sayfası `shadow-lo/PeerDesk-releases`: aynı iş akışı kurulum dosyasını oraya da `PeerDesk-setup.exe` adıyla kopyalar; bunun için `RELEASES_TOKEN` gizli değeri gerekir (yoksa adım atlanır).
 - İmza anahtarı repoda değil, kullanıcının bilgisayarında (`%USERPROFILE%\.peerdesk-signing\updater.key`). Kaybolursa kurulu uygulamalar güncellenemez.
 
