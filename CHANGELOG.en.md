@@ -5,6 +5,11 @@ it speaks English; CHANGELOG.md has the Turkish ones. Keep both files in step:
 same versions, same items (a test checks the count), one sentence per item,
 starting with `- `.
 
+## 0.8.1
+
+- Hiding the wallpaper while your screen is shared is now off for everyone; if it stayed on from the previous version it is turned off, and you can turn it on under Settings > Video and audio.
+- The Windows key and its shortcuts now always go to the other side by default; the previous choice is switched to this once and can be changed in Settings.
+
 ## 0.8.0
 
 - You can pick a colour theme: Purple (default) or Graphite under Settings > Appearance.

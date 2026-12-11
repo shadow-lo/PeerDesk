@@ -1287,7 +1287,7 @@ type SystemKeys = "remote" | "local" | "fullscreen";
 /** Where Windows shortcuts act when controlling; anything unknown is the default. */
 function systemKeysMode(): SystemKeys {
   const m = settings.system_keys;
-  return m === "remote" || m === "local" ? m : "fullscreen";
+  return m === "fullscreen" || m === "local" ? m : "remote";
 }
 const SYSTEM_KEYS_TEXT = {
   remote: "set.systemKeysRemote",

@@ -6,6 +6,11 @@ başlasın. İngilizce arayüz ve GitHub sürüm sayfaları İngilizce notları
 CHANGELOG.en.md'den alır; iki dosyayı birlikte güncelle (aynı sürümler, aynı
 sayıda madde; bir test bunu denetler).
 
+## 0.8.1
+
+- Ekran paylaşılırken duvar kağıdını gizleme artık herkeste kapalı gelir; önceki sürümden açık kalmışsa kapanır, isteyen Ayarlar > Görüntü ve ses'ten açabilir.
+- Windows tuşu ve kısayolları artık varsayılan olarak hep karşıya gider; önceki ayar bir kez buna çevrilir, Ayarlar'dan değiştirilebilir.
+
 ## 0.8.0
 
 - Renk teması seçebilirsin: Ayarlar > Görünüm'den Mor (varsayılan) ya da Grafit.

@@ -70,7 +70,7 @@ pub struct Settings {
     /// When controlling: where the Windows key and the other system shortcuts
     /// act. "remote": on the other side (always, as in 0.6.2), "local": on
     /// this computer, "fullscreen": on the other side while the viewer is
-    /// full screen. Settings from before it are "fullscreen".
+    /// full screen. Settings from before it are "remote".
     pub system_keys: String,
     /// While this screen is shared: no desktop picture (see `wallpaper`).
     /// Off unless switched on.
@@ -84,6 +84,10 @@ pub struct Settings {
     /// UI language: "tr", "en", or "auto": Turkish if Windows is in Turkish,
     /// English otherwise (see `i18n`). Settings from before it are "auto".
     pub language: String,
+    /// Which change of defaults this file has been through (see
+    /// `DEFAULTS_REV`). Files from before it read as 0.
+    #[serde(default)]
+    pub(crate) defaults_rev: u32,
     pub devices: Vec<Device>,
     #[serde(skip_serializing)]
     contacts: Vec<Contact>,
@@ -105,17 +109,23 @@ impl Default for Settings {
             auto_update: true,
             prefer_gpu: true,
             audio: true,
-            system_keys: "fullscreen".into(),
+            system_keys: "remote".into(),
             hide_wallpaper: false,
             upload_limit_mbps: 0,
             downloads_dir: String::new(),
             log_to_file: false,
             language: "auto".into(),
+            defaults_rev: DEFAULTS_REV,
             devices: Vec::new(),
             contacts: Vec::new(),
         }
     }
 }
+
+/// Bumped when a default changes for everyone, saved or not.
+/// 1 (0.8.1): the wallpaper stays (0.7.0 hid it unasked and the file
+/// kept that), and Windows shortcuts always go to the other side.
+const DEFAULTS_REV: u32 = 1;
 
 /// Unpinned devices kept in history; the UI shows fewer.
 const HISTORY: usize = 30;
@@ -158,6 +168,16 @@ impl Settings {
                     pinned: true,
                     ..Device::default()
                 });
+            }
+        }
+        if s.defaults_rev < 1 {
+            s.hide_wallpaper = false;
+            s.system_keys = "remote".into();
+        }
+        if s.defaults_rev < DEFAULTS_REV {
+            s.defaults_rev = DEFAULTS_REV;
+            if !first_run {
+                let _ = s.save().inspect_err(|e| tracing::warn!("settings: {e}"));
             }
         }
         (s, first_run)
@@ -421,11 +441,11 @@ mod tests {
     }
 
     #[test]
-    fn system_keys_go_over_in_full_screen_unless_chosen() {
+    fn system_keys_go_over_unless_chosen() {
         let keys = |json: &str| serde_json::from_str::<Settings>(json).unwrap().system_keys;
         // From before the setting (0.6.2 always sent them), or a fresh install.
-        assert_eq!(keys(r#"{"audio":true}"#), "fullscreen");
-        assert_eq!(Settings::default().system_keys, "fullscreen");
+        assert_eq!(keys(r#"{"audio":true}"#), "remote");
+        assert_eq!(Settings::default().system_keys, "remote");
         assert_eq!(keys(r#"{"system_keys":"local"}"#), "local");
     }
 
@@ -440,5 +460,13 @@ mod tests {
         assert!(!hide(r#"{"audio":true}"#));
         assert!(!Settings::default().hide_wallpaper);
         assert!(hide(r#"{"hide_wallpaper":true}"#));
+    }
+
+    #[test]
+    fn old_files_are_marked_for_the_new_defaults() {
+        let rev = |json: &str| serde_json::from_str::<Settings>(json).unwrap().defaults_rev;
+        assert_eq!(rev(r#"{"hide_wallpaper":true}"#), 0);
+        assert_eq!(rev(r#"{"defaults_rev":1}"#), 1);
+        assert_eq!(Settings::default().defaults_rev, DEFAULTS_REV);
     }
 }

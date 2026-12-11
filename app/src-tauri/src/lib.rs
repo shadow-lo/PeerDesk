@@ -135,9 +135,11 @@ async fn save_settings(app: AppHandle, core: State<'_, Arc<Core>>, settings: Set
         let wallpaper =
             (cur.hide_wallpaper != settings.hide_wallpaper).then_some(settings.hide_wallpaper);
         let devices = std::mem::take(&mut cur.devices);
+        let defaults_rev = cur.defaults_rev;
         *cur = settings;
         // The device list has its own commands; never overwrite it from here.
         cur.devices = devices;
+        cur.defaults_rev = defaults_rev;
         cur.save().map_err(err)?;
         (restart, language, auto_update, wallpaper)
     };
