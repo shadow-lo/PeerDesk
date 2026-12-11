@@ -5,6 +5,25 @@ it speaks English; CHANGELOG.md has the Turkish ones. Keep both files in step:
 same versions, same items (a test checks the count), one sentence per item,
 starting with `- `.
 
+## 0.8.0
+
+- You can pick a colour theme: Purple (default) or Graphite under Settings > Appearance.
+- Both sides can send each other messages during a connection.
+- PeerDesk downloads new versions in the background and updates itself at a moment you're not using it, never during a connection; you can turn this off under Settings > About.
+- You can check for updates right away from Settings > About.
+- Connection history: your connections, incoming requests and file transfers are listed on this computer and can be cleared at any time.
+- Incognito mode now appears under a new throwaway ID and name every time and records nothing.
+- You can keep a log file for troubleshooting (Settings > About, off by default); IP addresses are left out.
+- A connection inside the local network shows as "local network" in the connection info.
+- You can choose the port for direct connections in Settings > Security; if it is taken, PeerDesk stays offline and says why.
+- You can choose where the Windows key and its shortcuts go: always to the other side, only in full screen (default) or on this computer.
+- You can hide your desktop wallpaper while your screen is shared (Settings > Video and audio, off by default): the other side sees a sharper picture and less data is sent; it comes back when the connection ends, slideshows too.
+- File offers that arrive one after another are asked about in turn; the first one is no longer lost.
+- Closing the laptop lid or unplugging the shared screen no longer freezes the picture; the main screen is shared instead.
+- Dragging the top bar in full screen leaves full screen, and the window can be snapped to the edge of the screen.
+
+Thanks to LostPersona0731 for the chat, automatic updates, connection history, incognito mode, port choice, shortcuts and wallpaper.
+
 ## 0.7.0
 
 - The interface can now be in English: pick Automatic, Türkçe or English under Settings > Device > Language; Automatic uses Turkish when Windows is in Turkish and English otherwise.

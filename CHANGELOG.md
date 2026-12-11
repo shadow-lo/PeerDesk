@@ -6,6 +6,25 @@ başlasın. İngilizce arayüz ve GitHub sürüm sayfaları İngilizce notları
 CHANGELOG.en.md'den alır; iki dosyayı birlikte güncelle (aynı sürümler, aynı
 sayıda madde; bir test bunu denetler).
 
+## 0.8.0
+
+- Renk teması seçebilirsin: Ayarlar > Görünüm'den Mor (varsayılan) ya da Grafit.
+- Bağlantı sırasında iki taraf birbirine mesaj yazabilir.
+- PeerDesk yeni sürümleri arka planda indirir ve kullanmadığın bir anda kendini günceller; bağlantı sürerken asla. Ayarlar > Hakkında'dan kapatabilirsin.
+- Ayarlar > Hakkında'dan güncellemeleri hemen kontrol edebilirsin.
+- Bağlantı geçmişi: yaptığın bağlantılar, gelen istekler ve dosya aktarımları bu bilgisayarda listelenir ve istediğin zaman silinebilir.
+- Gizli mod artık her açılışta yeni, geçici bir ID ve adla görünür ve hiçbir şey kaydetmez.
+- Sorun giderme için günlük dosyası tutabilirsin (Ayarlar > Hakkında, varsayılan kapalı); IP adresleri yazılmaz.
+- Aynı yerel ağdaki bir bağlantı, bağlantı bilgisinde "yerel ağ" olarak görünür.
+- Ayarlar > Güvenlik'ten doğrudan bağlantıların portunu seçebilirsin; port doluysa PeerDesk çevrimdışı kalır ve nedenini söyler.
+- Windows tuşu ve kısayollarının nereye gideceğini seçebilirsin: hep karşıya, sadece tam ekrandayken karşıya (varsayılan) ya da bu bilgisayarda.
+- Ekranın paylaşılırken masaüstü duvar kağıdını gizleyebilirsin (Ayarlar > Görüntü ve ses, varsayılan kapalı): karşı taraf daha net görür, daha az veri gider; bağlantı bitince geri gelir, slayt gösterisi de.
+- Art arda gelen dosya teklifleri sırayla sorulur; ilk teklif artık kaybolmaz.
+- Dizüstünün kapağı kapanınca ya da paylaşılan ekran çıkarılınca görüntü donmaz, ana ekrana geçer.
+- Tam ekrandayken üst çubuktan tutup sürükleyince tam ekrandan çıkılır ve pencere ekranın kenarına yaslanabilir.
+
+Sohbet, otomatik güncelleme, bağlantı geçmişi, gizli mod, port seçimi, kısayollar ve duvar kağıdı için LostPersona0731'e teşekkürler.
+
 ## 0.7.0
 
 - Arayüz artık İngilizce de olabilir: Ayarlar > Cihaz > Dil'den Otomatik, Türkçe ya da English seçebilirsin; Otomatik, Windows Türkçeyse Türkçe, değilse İngilizce açar.
