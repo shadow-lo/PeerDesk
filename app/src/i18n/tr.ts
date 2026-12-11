@@ -166,6 +166,11 @@ export const tr = {
   // Language names stay in their own language.
   "set.langTr": "Türkçe",
   "set.langEn": "English",
+  "set.appearance": "Görünüm",
+  "set.theme": "Tema",
+  "set.themeHint": "Sadece renkler değişir; düzen ve boyutlar aynı kalır.",
+  "set.themePurple": "Mor (varsayılan)",
+  "set.themeGraphite": "Grafit",
   "set.startup": "Başlangıç",
   "set.autostart": "Windows açılınca başlat",
   "set.autostartHint":

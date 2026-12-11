@@ -7,6 +7,9 @@ import { hydrateIcons, icon } from "./icons";
 import { barName } from "./names";
 import { checkForUpdate, showWhatsNew } from "./update";
 import { type Fit, Viewer } from "./viewer";
+import { getTheme, initTheme, setTheme, type Theme } from "./theme";
+
+initTheme();
 
 // ----- types (mirror the Rust side) -----
 
@@ -626,6 +629,7 @@ function fillSettings() {
   input("#s-use-system").checked = settings.use_system_name;
   $("#s-system-name").textContent = app.system_name || t("set.unknown");
   $<HTMLSelectElement>("#s-lang").value = ["tr", "en"].includes(settings.language) ? settings.language : "auto";
+  $<HTMLSelectElement>("#s-theme").value = getTheme();
   input("#s-name").value = settings.device_name;
   $("#s-name-row").hidden = settings.use_system_name;
   $("#s-incognito-note").hidden = !settings.incognito;
@@ -663,6 +667,8 @@ $<HTMLSelectElement>("#s-lang").onchange = async () => {
   app = await invoke<AppInfo>("app_info");
   applyLang();
 };
+
+$<HTMLSelectElement>("#s-theme").onchange = () => setTheme($<HTMLSelectElement>("#s-theme").value as Theme);
 
 input("#s-autostart").onchange = async () => {
   const want = input("#s-autostart").checked;

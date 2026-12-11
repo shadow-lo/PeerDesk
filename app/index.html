@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>PeerDesk</title>
     <link rel="icon" href="/logo.svg" />
+    <script src="/theme-boot.js"></script>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
@@ -197,6 +198,17 @@
                 <option value="auto" data-i18n="set.langAuto"></option>
                 <option value="tr" data-i18n="set.langTr"></option>
                 <option value="en" data-i18n="set.langEn"></option>
+              </select>
+            </div>
+          </div>
+
+          <div class="set-title" data-i18n="set.appearance"></div>
+          <div class="set-group">
+            <div class="set-row">
+              <div class="set-text"><strong data-i18n="set.theme"></strong><p data-i18n="set.themeHint"></p></div>
+              <select id="s-theme">
+                <option value="purple" data-i18n="set.themePurple"></option>
+                <option value="graphite" data-i18n="set.themeGraphite"></option>
               </select>
             </div>
           </div>

@@ -7,6 +7,9 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { initLang, pickLang, setLang, t, type Key } from "./i18n";
 import { hydrateIcons } from "./icons";
 import { barName } from "./names";
+import { initTheme } from "./theme";
+
+initTheme();
 
 interface Permissions {
   view: boolean;

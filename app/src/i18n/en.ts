@@ -182,6 +182,11 @@ export const en = {
   // Language names stay in their own language.
   "set.langTr": "Türkçe",
   "set.langEn": "English",
+  "set.appearance": "Appearance",
+  "set.theme": "Theme",
+  "set.themeHint": "Only the colours change; layout and sizes stay the same.",
+  "set.themePurple": "Purple (default)",
+  "set.themeGraphite": "Graphite",
   "set.startup": "Startup",
   "set.autostart": "Start with Windows",
   "set.autostartHint": 
