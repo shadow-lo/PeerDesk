@@ -17,7 +17,7 @@ use tauri::{AppHandle, Emitter, Manager, State, ipc::Channel, ipc::InvokeRespons
 
 use crate::{
     autoupdate::{AutoUpdate, WindowState},
-    core::{Core, NetError, NodeInfo, SessionInfo},
+    core::{ChatMessage, Core, NetError, NodeInfo, SessionInfo},
     settings::{Device, Settings},
 };
 
@@ -364,6 +364,23 @@ fn set_key_grab(core: State<'_, Arc<Core>>, on: bool) -> R<()> {
 }
 
 #[tauri::command]
+async fn send_chat(core: State<'_, Arc<Core>>, text: String) -> R<()> {
+    core.send_chat(&text).await.map_err(err)
+}
+
+/// This session's chat so far: a window that opens later catches up.
+#[tauri::command]
+fn chat_log(core: State<'_, Arc<Core>>) -> Vec<ChatMessage> {
+    core.chat_log()
+}
+
+/// Host: show or hide the chat under the bar.
+#[tauri::command]
+fn bar_chat(core: State<'_, Arc<Core>>, open: bool) -> R<()> {
+    core.set_bar_chat(open).map_err(err)
+}
+
+#[tauri::command]
 async fn send_files(core: State<'_, Arc<Core>>, paths: Vec<PathBuf>) -> R<u64> {
     core.send_files(paths).await.map_err(err)
 }
@@ -539,6 +556,9 @@ pub fn run() {
             send_input,
             send_key,
             set_key_grab,
+            send_chat,
+            chat_log,
+            bar_chat,
             send_files,
             answer_files,
             cancel_file,
