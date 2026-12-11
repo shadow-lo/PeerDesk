@@ -296,12 +296,23 @@ export const en = {
   "set.portBusy":
     "Port {port} can't be used: another program may be using it, so PeerDesk can't take connections right now. Choose another port or empty the box.",
   "set.portInvalid": "The port must be between 1024 and 65535. Leave the box empty for automatic.",
-  "set.mediaSub": "Applies while you're viewing another device.",
+  "set.mediaSub": "Picture, sound and keyboard during a connection.",
+  "set.whileViewing": "While you view another device",
+  "set.whileShared": "While someone is connected to this device",
+  "set.hideWallpaper": "Hide the wallpaper",
+  "set.hideWallpaperHint":
+    "Your desktop shows a plain background during the connection, and your wallpaper comes back when it ends. The other side sees a sharper picture and less data is sent. A slideshow, Windows Spotlight or a different wallpaper on each screen is left as it is.",
   "set.gpu": "Encode on the graphics card",
   "set.gpuHint": 
     "The other side compresses the picture on its graphics card: less CPU, smoother picture.",
   "set.audio": "Stream sound",
   "set.audioHint": "The sound of the computer you're viewing plays on yours.",
+  "set.systemKeys": "Windows shortcuts",
+  "set.systemKeysHint":
+    "Where keys like Win, Win+arrow keys, Win+D, Alt+Tab and Ctrl+Esc act. Applies while you may use the mouse and keyboard; Ctrl+Alt+Del and Win+L always act on this computer.",
+  "set.systemKeysRemote": "Always send to the other side",
+  "set.systemKeysFullScreen": "Send to the other side in full screen only",
+  "set.systemKeysLocal": "Keep them on this computer",
   "set.filesSub": "Incoming and outgoing file transfers.",
   "set.downloads": "Download folder",
   "set.downloadsHint": "If left empty: Downloads\\PeerDesk.",
@@ -407,6 +418,7 @@ export const en = {
   "sess.fitFit": "Fit",
   "sess.fitStretch": "Stretch",
   "sess.fitOriginal": "Actual size",
+  "sess.systemKeys": "Windows shortcuts (Win, Alt+Tab…): {mode}",
   "sess.files": "Files: drag them onto the window to send",
   "sess.fullScreen": "Full screen (F11)",
   "sess.window": "Back to the window (F11)",

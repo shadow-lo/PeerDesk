@@ -148,6 +148,14 @@
             <option value="original" data-i18n="sess.fitOriginal"></option>
           </select>
           <button class="pb" id="v-chat" data-i18n-title="chat.toggle"><i data-icon="chat" data-size="17"></i><span class="pb-badge" id="v-chat-badge" hidden></span></button>
+          <label class="pb pick" id="v-keys-pick">
+            <i data-icon="keyboard" data-size="17"></i>
+            <select id="v-keys">
+              <option value="remote" data-i18n="set.systemKeysRemote"></option>
+              <option value="fullscreen" data-i18n="set.systemKeysFullScreen"></option>
+              <option value="local" data-i18n="set.systemKeysLocal"></option>
+            </select>
+          </label>
           <button class="pb" id="v-files" data-i18n-title="sess.files"><i data-icon="transfer" data-size="17"></i></button>
           <button class="pb" id="v-full" data-i18n-title="sess.fullScreen"><i data-icon="expand" data-size="17"></i></button>
           <button class="pb" id="v-hide" data-i18n-title="sess.hideBar"><i data-icon="hide-down" data-size="17"></i></button>
@@ -302,6 +310,7 @@
         <section class="set-pane" data-pane="media" hidden>
           <h2 data-i18n="set.media"></h2>
           <p class="pane-sub" data-i18n="set.mediaSub"></p>
+          <div class="set-title" data-i18n="set.whileViewing"></div>
           <div class="set-group">
             <div class="set-row">
               <div class="set-text"><strong data-i18n="set.gpu"></strong><p data-i18n="set.gpuHint"></p></div>
@@ -310,6 +319,21 @@
             <div class="set-row">
               <div class="set-text"><strong data-i18n="set.audio"></strong><p data-i18n="set.audioHint"></p></div>
               <label class="switch"><input type="checkbox" id="s-audio" /><span></span></label>
+            </div>
+            <div class="set-row">
+              <div class="set-text"><strong data-i18n="set.systemKeys"></strong><p data-i18n="set.systemKeysHint"></p></div>
+              <select id="s-keys">
+                <option value="remote" data-i18n="set.systemKeysRemote"></option>
+                <option value="fullscreen" data-i18n="set.systemKeysFullScreen"></option>
+                <option value="local" data-i18n="set.systemKeysLocal"></option>
+              </select>
+            </div>
+          </div>
+          <div class="set-title" data-i18n="set.whileShared"></div>
+          <div class="set-group">
+            <div class="set-row">
+              <div class="set-text"><strong data-i18n="set.hideWallpaper"></strong><p data-i18n="set.hideWallpaperHint"></p></div>
+              <label class="switch"><input type="checkbox" id="s-wallpaper" /><span></span></label>
             </div>
           </div>
         </section>

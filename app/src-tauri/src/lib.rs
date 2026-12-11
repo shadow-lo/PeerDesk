@@ -7,6 +7,7 @@ mod keygrab;
 mod logfile;
 mod settings;
 mod tray;
+mod wallpaper;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -123,7 +124,7 @@ fn get_settings(core: State<'_, Arc<Core>>) -> Settings {
 async fn save_settings(app: AppHandle, core: State<'_, Arc<Core>>, settings: Settings) -> R<()> {
     settings.validate().map_err(err)?;
     logfile::enable(settings.log_to_file);
-    let (restart, language, auto_update) = {
+    let (restart, language, auto_update, wallpaper) = {
         let mut cur = core.settings.lock().unwrap();
         let restart = cur.relay_url != settings.relay_url
             || cur.private_mode != settings.private_mode
@@ -131,15 +132,21 @@ async fn save_settings(app: AppHandle, core: State<'_, Arc<Core>>, settings: Set
             || cur.upload_limit_mbps != settings.upload_limit_mbps;
         let language = (cur.language != settings.language).then(|| settings.language.clone());
         let auto_update = cur.auto_update != settings.auto_update;
+        let wallpaper =
+            (cur.hide_wallpaper != settings.hide_wallpaper).then_some(settings.hide_wallpaper);
         let devices = std::mem::take(&mut cur.devices);
         *cur = settings;
         // The device list has its own commands; never overwrite it from here.
         cur.devices = devices;
         cur.save().map_err(err)?;
-        (restart, language, auto_update)
+        (restart, language, auto_update, wallpaper)
     };
     if auto_update {
         app.state::<Arc<AutoUpdate>>().wake();
+    }
+    // Turned on or off while this screen is shared: at once.
+    if let Some(on) = wallpaper {
+        core.set_hide_wallpaper(on);
     }
     // Outside the settings lock: the tray and windows work on the main thread.
     if let Some(l) = language {
@@ -470,6 +477,8 @@ pub fn run() {
             let core = Core::new(app.handle().clone());
             logfile::enable(core.settings.lock().unwrap().log_to_file);
             app.manage(core.clone());
+            // A run that ended while hiding the wallpaper leaves it hidden.
+            wallpaper::restore_leftover();
             i18n::set(&core.settings.lock().unwrap().language);
             if let Err(e) = tray::create(app.handle()) {
                 tracing::warn!("tray icon: {e}");

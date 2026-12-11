@@ -67,6 +67,14 @@ pub struct Settings {
     pub prefer_gpu: bool,
     /// When viewing: stream the host's sound.
     pub audio: bool,
+    /// When controlling: where the Windows key and the other system shortcuts
+    /// act. "remote": on the other side (always, as in 0.6.2), "local": on
+    /// this computer, "fullscreen": on the other side while the viewer is
+    /// full screen. Settings from before it are "fullscreen".
+    pub system_keys: String,
+    /// While this screen is shared: no desktop picture (see `wallpaper`).
+    /// Settings from before it have it on.
+    pub hide_wallpaper: bool,
     /// Upper limit for file uploads in Mbit/s; 0 = unlimited.
     pub upload_limit_mbps: u32,
     /// Where received files go; empty = Downloads\PeerDesk.
@@ -98,6 +106,8 @@ impl Default for Settings {
             auto_update: true,
             prefer_gpu: true,
             audio: true,
+            system_keys: "fullscreen".into(),
+            hide_wallpaper: true,
             upload_limit_mbps: 0,
             downloads_dir: String::new(),
             log_to_file: true,
@@ -409,5 +419,27 @@ mod tests {
         assert!(Settings::default().log_to_file);
         assert!(log(r#"{"language":"tr"}"#));
         assert!(!log(r#"{"log_to_file":false}"#));
+    }
+
+    #[test]
+    fn system_keys_go_over_in_full_screen_unless_chosen() {
+        let keys = |json: &str| serde_json::from_str::<Settings>(json).unwrap().system_keys;
+        // From before the setting (0.6.2 always sent them), or a fresh install.
+        assert_eq!(keys(r#"{"audio":true}"#), "fullscreen");
+        assert_eq!(Settings::default().system_keys, "fullscreen");
+        assert_eq!(keys(r#"{"system_keys":"local"}"#), "local");
+    }
+
+    #[test]
+    fn wallpaper_hidden_unless_turned_off() {
+        let hide = |json: &str| {
+            serde_json::from_str::<Settings>(json)
+                .unwrap()
+                .hide_wallpaper
+        };
+        // From before the setting, or a fresh install.
+        assert!(hide(r#"{"audio":true}"#));
+        assert!(Settings::default().hide_wallpaper);
+        assert!(!hide(r#"{"hide_wallpaper":false}"#));
     }
 }
