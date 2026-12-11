@@ -73,14 +73,13 @@ pub struct Settings {
     /// full screen. Settings from before it are "fullscreen".
     pub system_keys: String,
     /// While this screen is shared: no desktop picture (see `wallpaper`).
-    /// Settings from before it have it on.
+    /// Off unless switched on.
     pub hide_wallpaper: bool,
     /// Upper limit for file uploads in Mbit/s; 0 = unlimited.
     pub upload_limit_mbps: u32,
     /// Where received files go; empty = Downloads\PeerDesk.
     pub downloads_dir: String,
-    /// Write the troubleshooting log (see `logfile`). On unless switched off,
-    /// also for settings from before the switch.
+    /// Write the troubleshooting log (see `logfile`). Off unless switched on.
     pub log_to_file: bool,
     /// UI language: "tr", "en", or "auto": Turkish if Windows is in Turkish,
     /// English otherwise (see `i18n`). Settings from before it are "auto".
@@ -107,10 +106,10 @@ impl Default for Settings {
             prefer_gpu: true,
             audio: true,
             system_keys: "fullscreen".into(),
-            hide_wallpaper: true,
+            hide_wallpaper: false,
             upload_limit_mbps: 0,
             downloads_dir: String::new(),
-            log_to_file: true,
+            log_to_file: false,
             language: "auto".into(),
             devices: Vec::new(),
             contacts: Vec::new(),
@@ -413,12 +412,12 @@ mod tests {
     }
 
     #[test]
-    fn the_log_is_on_unless_switched_off() {
+    fn the_log_is_off_unless_switched_on() {
         let log = |json: &str| serde_json::from_str::<Settings>(json).unwrap().log_to_file;
         // A fresh install, and settings from before the switch.
-        assert!(Settings::default().log_to_file);
-        assert!(log(r#"{"language":"tr"}"#));
-        assert!(!log(r#"{"log_to_file":false}"#));
+        assert!(!Settings::default().log_to_file);
+        assert!(!log(r#"{"language":"tr"}"#));
+        assert!(log(r#"{"log_to_file":true}"#));
     }
 
     #[test]
@@ -431,15 +430,15 @@ mod tests {
     }
 
     #[test]
-    fn wallpaper_hidden_unless_turned_off() {
+    fn wallpaper_stays_unless_turned_on() {
         let hide = |json: &str| {
             serde_json::from_str::<Settings>(json)
                 .unwrap()
                 .hide_wallpaper
         };
         // From before the setting, or a fresh install.
-        assert!(hide(r#"{"audio":true}"#));
-        assert!(Settings::default().hide_wallpaper);
-        assert!(!hide(r#"{"hide_wallpaper":false}"#));
+        assert!(!hide(r#"{"audio":true}"#));
+        assert!(!Settings::default().hide_wallpaper);
+        assert!(hide(r#"{"hide_wallpaper":true}"#));
     }
 }

@@ -467,7 +467,7 @@ struct Chat {
     /// Our screen, while the peer is watching it.
     screen: std::sync::Mutex<Option<ScreenHost>>,
     /// Monitor the peer is watching; remote input is mapped onto it.
-    screen_monitor: std::sync::atomic::AtomicU32,
+    screen_monitor: Arc<std::sync::atomic::AtomicU32>,
     /// Applies the peer's mouse and keyboard; releases everything when dropped.
     input: std::sync::Mutex<Option<Injector>>,
     input_error_shown: AtomicBool,
@@ -496,7 +496,7 @@ async fn chat(
         start: Instant::now(),
         all_sent: tokio::sync::Notify::new(),
         screen: std::sync::Mutex::new(None),
-        screen_monitor: std::sync::atomic::AtomicU32::new(0),
+        screen_monitor: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         input: std::sync::Mutex::new(None),
         input_error_shown: AtomicBool::new(false),
     });
@@ -627,8 +627,12 @@ impl Chat {
             return;
         }
         let mut guard = self.input.lock().unwrap();
+        let monitor = self.screen_monitor.load(Ordering::Relaxed) as usize;
+        // The screen host moved to another monitor: input follows.
+        if guard.as_ref().is_some_and(|i| i.index() != monitor) {
+            guard.take();
+        }
         if guard.is_none() {
-            let monitor = self.screen_monitor.load(Ordering::Relaxed) as usize;
             match Injector::new(monitor) {
                 Ok(i) => *guard = Some(i),
                 Err(e) => {
@@ -800,7 +804,12 @@ impl Chat {
                 // Re-map input onto the newly shared monitor.
                 self.input.lock().unwrap().take();
                 let res = if self.session.granted().view {
-                    ScreenHost::start(self.session.clone(), req, !self.session.granted().control)
+                    ScreenHost::start(
+                        self.session.clone(),
+                        req,
+                        !self.session.granted().control,
+                        self.screen_monitor.clone(),
+                    )
                 } else {
                     Err(anyhow::anyhow!("screen viewing not permitted"))
                 };

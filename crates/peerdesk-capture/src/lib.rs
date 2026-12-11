@@ -21,7 +21,7 @@ pub struct Frame {
     pub captured_unix_us: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorInfo {
     pub index: usize,
     pub name: String,
@@ -119,6 +119,12 @@ impl FrameSlot {
         self.state.lock().unwrap().closed = true;
         self.cond.notify_all();
     }
+
+    /// Open again for a capture that replaces one that ended.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn reopen(&self) {
+        self.state.lock().unwrap().closed = false;
+    }
 }
 
 pub fn unix_us() -> u64 {
@@ -148,5 +154,8 @@ impl Capturer {
     }
     pub fn restart(&mut self, _cfg: CaptureConfig) -> anyhow::Result<()> {
         Ok(())
+    }
+    pub fn is_present(&self) -> bool {
+        true
     }
 }

@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
+import { getCurrentWindow, PhysicalPosition, UserAttentionType } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { ChatBox, preview } from "./chat";
 import { initLang, locale, pickLang, setLang, t, tSaved, type Key } from "./i18n";
@@ -1392,6 +1392,9 @@ async function setFullscreen(on: boolean) {
   fullscreen = on;
   syncSystemKeys();
   document.body.classList.toggle("fullscreen", on);
+  // In full screen the bar's handle drags the window out of it (below);
+  // Windows' own drag would leave a full-screen window that won't snap.
+  $(".pill-peer").toggleAttribute("data-tauri-drag-region", !on);
   $("#v-full").innerHTML = icon("expand", 17);
   $("#v-full").title = t(on ? "sess.window" : "sess.fullScreen");
   try {
@@ -1401,6 +1404,44 @@ async function setFullscreen(on: boolean) {
   }
 }
 $("#v-full").onclick = () => setFullscreen(!fullscreen);
+
+// Dragging the bar's handle in full screen leaves full screen, as in a
+// browser: the window comes back at its normal size under the pointer and
+// goes on moving with it, so Windows can snap it where it is dropped.
+// A click (no movement) does nothing.
+$(".pill-peer").addEventListener("mousedown", (down) => {
+  if (!fullscreen || down.button !== 0) return;
+  down.preventDefault();
+  const handle = $(".pill-peer");
+  const stop = () => {
+    window.removeEventListener("mousemove", move);
+    window.removeEventListener("mouseup", stop);
+  };
+  const move = async (e: MouseEvent) => {
+    if (Math.hypot(e.screenX - down.screenX, e.screenY - down.screenY) < 6) return;
+    stop();
+    // Where the handle was grabbed, as a share of the screen's width, and
+    // how far below the top: kept under the pointer once the window is small.
+    const across = e.clientX / window.innerWidth;
+    const below = e.clientY;
+    await setFullscreen(false);
+    try {
+      if (await win.isMaximized()) await win.unmaximize();
+      const scale = window.devicePixelRatio;
+      const size = await win.outerSize();
+      const x = Math.round(e.screenX * scale - across * size.width);
+      const y = Math.round((e.screenY - Math.min(below, handle.getBoundingClientRect().bottom)) * scale);
+      await win.setPosition(new PhysicalPosition(x, Math.max(y, 0)));
+      // Still holding the button: Windows takes the move over from here.
+      await win.startDragging();
+    } catch (err) {
+      console.warn(err);
+    }
+  };
+  window.addEventListener("mousemove", move);
+  window.addEventListener("mouseup", stop);
+});
+
 window.addEventListener("keydown", (e) => {
   if (e.code === "F11" && session?.role === "viewer") {
     e.preventDefault();

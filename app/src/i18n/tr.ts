@@ -283,7 +283,7 @@ export const tr = {
   "set.whileShared": "Biri bu cihaza bağlıyken",
   "set.hideWallpaper": "Duvar kağıdını gizle",
   "set.hideWallpaperHint":
-    "Bağlantı boyunca masaüstün düz renk görünür, bağlantı bitince duvar kağıdın geri gelir. Karşı taraf daha net görür, daha az veri gider. Slayt gösterisine, Windows Spotlight'a ve ekran başına ayrı duvar kağıdına dokunulmaz.",
+    "Bağlantı boyunca masaüstün düz renk görünür, bağlantı bitince duvar kağıdın geri gelir. Karşı taraf daha net görür, daha az veri gider. Slayt gösterisi durur ve olduğu gibi geri gelir; Windows Spotlight'a ve ekran başına ayrı duvar kağıdına dokunulmaz.",
   "set.gpu": "Ekran kartıyla kodla",
   "set.gpuHint": "Karşı taraf görüntüyü ekran kartıyla sıkıştırır: daha az işlemci, daha akıcı.",
   "set.audio": "Sesi aktar",

@@ -301,7 +301,7 @@ export const en = {
   "set.whileShared": "While someone is connected to this device",
   "set.hideWallpaper": "Hide the wallpaper",
   "set.hideWallpaperHint":
-    "Your desktop shows a plain background during the connection, and your wallpaper comes back when it ends. The other side sees a sharper picture and less data is sent. A slideshow, Windows Spotlight or a different wallpaper on each screen is left as it is.",
+    "Your desktop shows a plain background during the connection, and your wallpaper comes back when it ends. The other side sees a sharper picture and less data is sent. A slideshow pauses and comes back as it was; Windows Spotlight or a different wallpaper on each screen is left as it is.",
   "set.gpu": "Encode on the graphics card",
   "set.gpuHint": 
     "The other side compresses the picture on its graphics card: less CPU, smoother picture.",

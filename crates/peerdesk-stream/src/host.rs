@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::Result;
-use peerdesk_capture::{CaptureConfig, Capturer};
+use peerdesk_capture::{CaptureConfig, Capturer, FrameSlot, MonitorInfo};
 use peerdesk_codec::{
     Encoder, EncoderConfig, OpenH264Encoder, Scaler, default_bitrate_kbps, fit_within,
 };
@@ -37,6 +37,17 @@ struct Shared {
     keyframe: AtomicBool,
     /// Bitrate the adaptive controller wants; the encoder thread applies it.
     target_kbps: AtomicU32,
+    /// The running capture; the encoder thread moves it to another monitor
+    /// when the shared one goes away.
+    capture: Mutex<Capture>,
+    /// The monitor shared now, as in [`ScreenRequest::monitor`] (0 = main
+    /// screen). Shared with whoever maps remote input onto it.
+    monitor: Arc<AtomicU32>,
+}
+
+struct Capture {
+    capturer: Option<Capturer>,
+    cfg: CaptureConfig,
 }
 
 /// A running screen share. Stops when dropped.
@@ -44,8 +55,6 @@ pub struct ScreenHost {
     shared: Arc<Shared>,
     encoder_thread: Option<thread::JoinHandle<()>>,
     sender_task: tokio::task::JoinHandle<()>,
-    capturer: Option<Capturer>,
-    capture: CaptureConfig,
     audio: Option<crate::audio::AudioHost>,
     stats_task: tokio::task::JoinHandle<()>,
 }
@@ -53,20 +62,33 @@ pub struct ScreenHost {
 impl ScreenHost {
     /// Start capturing and streaming to `session`. `cursor`: draw this
     /// machine's mouse pointer into the picture. Off while the viewer controls
-    /// the mouse, so it sees only its own pointer instead of two.
-    pub fn start(session: Arc<Session>, req: ScreenRequest, cursor: bool) -> Result<Self> {
+    /// the mouse, so it sees only its own pointer instead of two. `monitor`
+    /// is set to the monitor shared, now and whenever that changes (the
+    /// shared one went away: the main screen is shared instead).
+    pub fn start(
+        session: Arc<Session>,
+        req: ScreenRequest,
+        cursor: bool,
+        monitor: Arc<AtomicU32>,
+    ) -> Result<Self> {
         let capture = CaptureConfig {
             monitor: req.monitor as usize,
             max_fps: u32::from(req.max_fps.clamp(1, 240)),
             cursor,
         };
         let (capturer, slot) = Capturer::start(capture)?;
+        monitor.store(req.monitor, Ordering::Relaxed);
         let shared = Arc::new(Shared {
             flow: Mutex::new(Flow::default()),
             flow_cond: Condvar::new(),
             stop: AtomicBool::new(false),
             keyframe: AtomicBool::new(false),
             target_kbps: AtomicU32::new(0),
+            capture: Mutex::new(Capture {
+                capturer: Some(capturer),
+                cfg: capture,
+            }),
+            monitor,
         });
 
         // Encoder thread -> async sender. Small buffer: flow control lives in `Flow`.
@@ -154,8 +176,6 @@ impl ScreenHost {
             shared,
             encoder_thread: Some(encoder_thread),
             sender_task,
-            capturer: Some(capturer),
-            capture,
             audio,
             stats_task,
         })
@@ -181,12 +201,14 @@ impl ScreenHost {
 
     /// Show or hide this machine's mouse pointer in the stream.
     pub fn set_cursor(&mut self, cursor: bool) -> Result<()> {
-        if self.capture.cursor == cursor {
+        let mut cap = self.shared.capture.lock().unwrap();
+        if cap.cfg.cursor == cursor {
             return Ok(());
         }
-        self.capture.cursor = cursor;
-        match self.capturer.as_mut() {
-            Some(c) => c.restart(self.capture),
+        cap.cfg.cursor = cursor;
+        let cfg = cap.cfg;
+        match cap.capturer.as_mut() {
+            Some(c) => c.restart(cfg),
             None => Ok(()),
         }
     }
@@ -203,7 +225,8 @@ impl ScreenHost {
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.flow_cond.notify_all();
         self.audio.take();
-        if let Some(c) = self.capturer.take() {
+        let capturer = self.shared.capture.lock().unwrap().capturer.take();
+        if let Some(c) = capturer {
             c.stop();
         }
         if let Some(t) = self.encoder_thread.take() {
@@ -226,14 +249,116 @@ enum Outgoing {
     Stopped(String),
 }
 
+/// How often the monitors are looked at while sharing.
+const WATCH_EVERY: Duration = Duration::from_secs(2);
+
+/// How long sharing waits for a monitor to share, after the shared one went
+/// away and none could be taken instead (every screen off, say).
+const LOST_FOR: Duration = Duration::from_secs(60);
+
+/// Keeps an eye on the monitors while sharing.
+struct Watch {
+    checked: Instant,
+    /// The monitors the viewer was last told about.
+    told: Vec<MonitorInfo>,
+    /// Since when no monitor could be shared.
+    lost: Option<Instant>,
+}
+
+impl Watch {
+    fn new() -> Self {
+        Self {
+            checked: Instant::now(),
+            told: peerdesk_capture::monitors().unwrap_or_default(),
+            lost: None,
+        }
+    }
+
+    /// Look at the monitors when it is time (at once when the capture
+    /// ended). The shared one went away: share the main screen instead.
+    /// True when the viewer should hear about the monitors again.
+    fn check(&mut self, shared: &Shared, slot: &FrameSlot) -> Result<bool> {
+        let ended = slot.is_closed();
+        if !ended && self.checked.elapsed() < WATCH_EVERY {
+            return Ok(false);
+        }
+        if ended && self.lost.is_some() && self.checked.elapsed() < Duration::from_millis(500) {
+            // Waiting for a monitor: don't spin.
+            thread::sleep(Duration::from_millis(200));
+            return Ok(false);
+        }
+        self.checked = Instant::now();
+        let mut tell = false;
+        let mut cap = shared.capture.lock().unwrap();
+        let cfg = cap.cfg;
+        let Some(capturer) = cap.capturer.as_mut() else {
+            return Ok(false); // stopping
+        };
+        let gone = !capturer.is_present();
+        if ended || gone {
+            // Still there (the capture ended for another reason): the same
+            // monitor again. Gone: the main screen.
+            let next = CaptureConfig {
+                monitor: if gone { 0 } else { cfg.monitor },
+                ..cfg
+            };
+            match capturer.restart(next) {
+                Ok(()) => {
+                    tracing::info!(
+                        "shared monitor {}; now sharing monitor {}",
+                        if gone { "went away" } else { "stopped" },
+                        next.monitor
+                    );
+                    cap.cfg = next;
+                    shared.monitor.store(next.monitor as u32, Ordering::Relaxed);
+                    shared.keyframe.store(true, Ordering::Relaxed);
+                    self.lost = None;
+                    tell = true;
+                }
+                Err(e) => {
+                    let since = *self.lost.get_or_insert_with(Instant::now);
+                    tracing::debug!("no monitor to share yet: {e:#}");
+                    if since.elapsed() > LOST_FOR {
+                        anyhow::bail!("screen capture ended, no monitor to share: {e:#}");
+                    }
+                }
+            }
+        }
+        drop(cap);
+        let now = peerdesk_capture::monitors().unwrap_or_default();
+        if now != self.told {
+            self.told = now;
+            tell = true;
+        }
+        Ok(tell)
+    }
+}
+
+/// The monitors, as the viewer is told about them.
+fn monitor_list() -> Vec<peerdesk_proto::MonitorDesc> {
+    peerdesk_capture::monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| peerdesk_proto::MonitorDesc {
+            index: m.index as u32,
+            name: m.name,
+            width: m.width,
+            height: m.height,
+        })
+        .collect()
+}
+
 fn encode_loop(
     shared: &Shared,
-    slot: &peerdesk_capture::FrameSlot,
+    slot: &FrameSlot,
     req: ScreenRequest,
     audio: bool,
     tx: &mpsc::Sender<Outgoing>,
 ) -> Result<()> {
     let mut encoder: Option<Box<dyn Encoder>> = None;
+    let mut info: Option<ScreenInfo> = None;
+    let mut watch = Watch::new();
+    let mut tell = false;
     let mut scaler = Scaler::new();
     let started = Instant::now();
     let threads = thread::available_parallelism()
@@ -257,10 +382,8 @@ fn encode_loop(
             return Ok(());
         }
 
+        tell |= watch.check(shared, slot)?;
         let Some(frame) = slot.take(Duration::from_millis(200)) else {
-            if slot.is_closed() {
-                anyhow::bail!("screen capture ended");
-            }
             continue;
         };
 
@@ -286,12 +409,7 @@ fn encode_loop(
             drop(encoder.take());
             let (enc, encoder_name) = create_encoder(req.encoder, cfg)?;
             encoder = Some(enc);
-            {
-                let mut flow = shared.flow.lock().unwrap();
-                flow.rate = Some(RateController::new(bitrate_kbps));
-            }
-            shared.target_kbps.store(bitrate_kbps, Ordering::Relaxed);
-            let _ = tx.blocking_send(Outgoing::Info(ScreenInfo {
+            info = Some(ScreenInfo {
                 width: w,
                 height: h,
                 source_width: frame.width,
@@ -300,20 +418,28 @@ fn encode_loop(
                 bitrate_kbps,
                 encoder: encoder_name,
                 audio,
-                monitor: req.monitor,
-                monitors: peerdesk_capture::monitors()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|m| peerdesk_proto::MonitorDesc {
-                        index: m.index as u32,
-                        name: m.name,
-                        width: m.width,
-                        height: m.height,
-                    })
-                    .collect(),
-            }));
+                monitor: 0,
+                monitors: Vec::new(),
+            });
+            {
+                let mut flow = shared.flow.lock().unwrap();
+                flow.rate = Some(RateController::new(bitrate_kbps));
+            }
+            shared.target_kbps.store(bitrate_kbps, Ordering::Relaxed);
+            tell = true;
         }
         let enc = encoder.as_mut().expect("encoder configured above");
+        if std::mem::take(&mut tell)
+            && let Some(info) = &info
+        {
+            let _ = tx.blocking_send(Outgoing::Info(ScreenInfo {
+                source_width: frame.width,
+                source_height: frame.height,
+                monitor: shared.monitor.load(Ordering::Relaxed),
+                monitors: monitor_list(),
+                ..info.clone()
+            }));
+        }
         if shared.keyframe.swap(false, Ordering::Relaxed) {
             enc.request_keyframe();
         }

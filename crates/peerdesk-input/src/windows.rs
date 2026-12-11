@@ -410,6 +410,9 @@ impl Drop for KeyGrab {
     }
 }
 
+/// How often [`Injector`] reads where its monitor is.
+const MONITOR_REREAD: Duration = Duration::from_secs(1);
+
 /// Applies remote input to this machine. Releases everything it pressed when dropped,
 /// so a disconnect can never leave a key or mouse button stuck.
 ///
@@ -418,7 +421,11 @@ impl Drop for KeyGrab {
 /// Clicks and wheel over our window and keys while it has focus are dropped,
 /// and a drag cannot be carried onto it (no dropping files to send them away).
 pub struct Injector {
+    index: usize,
     monitor: MonitorRect,
+    /// When `monitor` was last read: monitors move (a laptop lid closed
+    /// makes another one the main screen, resolution changes).
+    read_at: Instant,
     keys: HashSet<(u16, bool)>,
     buttons: HashSet<MouseButton>,
 }
@@ -427,7 +434,9 @@ impl Injector {
     /// `monitor`: 1-based index of the shared monitor, 0 = primary.
     pub fn new(monitor: usize) -> Result<Self> {
         Ok(Self {
+            index: monitor,
             monitor: monitor_rect(monitor)?,
+            read_at: Instant::now(),
             keys: HashSet::new(),
             buttons: HashSet::new(),
         })
@@ -437,7 +446,18 @@ impl Injector {
         self.monitor
     }
 
+    /// The monitor index this injector maps onto (0 = primary).
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
     pub fn apply(&mut self, ev: InputEvent) -> Result<()> {
+        if self.read_at.elapsed() >= MONITOR_REREAD {
+            self.read_at = Instant::now();
+            if let Ok(rect) = monitor_rect(self.index) {
+                self.monitor = rect;
+            }
+        }
         // The person at this computer comes first: while they use the mouse or
         // keyboard, remote input waits (only releases of what we hold get through).
         if local_input_active() {

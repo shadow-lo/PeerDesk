@@ -9,6 +9,12 @@
 //! put back right away (on a network share that is offline, say) is tried
 //! again for a while.
 //!
+//! A slideshow can't be put back that way (setting a picture would end it):
+//! there the desktop background is switched off and on again instead
+//! (`IDesktopWallpaper::Enable`), which keeps the slideshow as it was. That
+//! switch is saved, so the marker matters more there: a PeerDesk that died
+//! switches it back on at its next start.
+//!
 //! All the work happens on one thread, in the order asked: it decodes
 //! pictures and asks Explorer, which can take a while.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -22,6 +28,10 @@ struct Original {
     shown: Vec<u16>,
     /// Windows' saved setting then (`HKCU\Control Panel\Desktop\WallPaper`).
     saved: Vec<u16>,
+    /// Hidden by switching the background off (a slideshow), not by
+    /// showing no picture.
+    #[serde(default)]
+    switched_off: bool,
 }
 
 /// Why a picture is on the desktop again in the middle of a session.
@@ -245,19 +255,28 @@ mod imp {
         if shown.is_empty() {
             return None; // a plain background already
         }
-        if let Some(why) = unsupported(com) {
-            tracing::info!("wallpaper left as it is: {why}");
-            return None;
-        }
+        let switched_off = match how(com) {
+            Ok(how) => how == How::SwitchOff,
+            Err(why) => {
+                tracing::info!("wallpaper left as it is: {why}");
+                return None;
+            }
+        };
         let o = Original {
             shown,
             saved: saved(),
+            switched_off,
         };
         if let Err(e) = write_marker(&o) {
             tracing::warn!("wallpaper not hidden: no marker: {e}");
             return None;
         }
-        if let Err(e) = set(&[]) {
+        let hidden = if switched_off {
+            switch(false)
+        } else {
+            set(&[])
+        };
+        if let Err(e) = hidden {
             tracing::warn!("hiding the wallpaper: {e}");
             remove_marker();
             return None;
@@ -266,16 +285,25 @@ mod imp {
         Some(o)
     }
 
-    /// Why this background can't be hidden and put back as it was.
-    fn unsupported(com: bool) -> Option<&'static str> {
+    #[derive(Debug, PartialEq, Eq)]
+    enum How {
+        /// Show no picture, then the same one again.
+        Picture,
+        /// Switch the background off and on (a slideshow).
+        SwitchOff,
+    }
+
+    /// How this background can be hidden and put back as it was, or why it
+    /// can't.
+    fn how(com: bool) -> Result<How, &'static str> {
+        if !com {
+            return Err("no COM");
+        }
         // Not documented, but what Settings writes.
         match background_type() {
-            Some(2) => return Some("slideshow"),
-            Some(3) => return Some("Windows Spotlight"),
+            Some(2) => return Ok(How::SwitchOff),
+            Some(3) => return Err("Windows Spotlight"),
             _ => {}
-        }
-        if !com {
-            return Some("no COM");
         }
         // SAFETY: COM is started on this thread (`run`), and the object and
         // its string stay on it; the string goes back to the COM allocator.
@@ -285,11 +313,11 @@ mod imp {
                 Ok(d) => d,
                 Err(e) => {
                     tracing::debug!("desktop wallpaper: {e}");
-                    return Some("Explorer did not answer");
+                    return Err("Explorer did not answer");
                 }
             };
             if dw.GetStatus().is_ok_and(|s| s.0 & DSS_SLIDESHOW.0 != 0) {
-                return Some("slideshow");
+                return Ok(How::SwitchOff);
             }
             // One picture on every screen comes back as its path; a
             // different one per screen (or a slideshow) as nothing.
@@ -297,14 +325,27 @@ mod imp {
                 Ok(p) if !p.is_null() => {
                     let one = !p.as_wide().is_empty();
                     CoTaskMemFree(Some(p.0 as *const _));
-                    (!one).then_some("a different picture on each screen")
+                    if one {
+                        Ok(How::Picture)
+                    } else {
+                        Err("a different picture on each screen")
+                    }
                 }
-                Ok(_) => Some("a different picture on each screen"),
+                Ok(_) => Err("a different picture on each screen"),
                 Err(e) => {
                     tracing::debug!("desktop wallpaper: {e}");
-                    Some("Explorer did not answer")
+                    Err("Explorer did not answer")
                 }
             }
+        }
+    }
+
+    /// Switch the desktop background on or off; slideshow settings stay.
+    fn switch(on: bool) -> windows::core::Result<()> {
+        // SAFETY: called on the worker thread, where COM is started (`run`).
+        unsafe {
+            let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)?;
+            dw.Enable(on)
         }
     }
 
@@ -312,6 +353,13 @@ mod imp {
         let Some(o) = hidden.as_mut() else { return };
         let now = shown();
         if now.is_empty() {
+            return;
+        }
+        if o.switched_off {
+            // Switched back on meanwhile (by the person, in Settings): it stays.
+            tracing::info!("the background was switched on again; it stays");
+            remove_marker();
+            *hidden = None;
             return;
         }
         match why_back(o, &saved()) {
@@ -351,6 +399,20 @@ mod imp {
     }
 
     fn put_back(o: &Original) -> Outcome {
+        if o.switched_off {
+            if shown().is_empty() {
+                if let Err(e) = switch(true) {
+                    tracing::debug!("switching the background on: {e}");
+                    return Outcome::Later;
+                }
+                if shown().is_empty() {
+                    return Outcome::Later;
+                }
+                tracing::info!("wallpaper back");
+            }
+            remove_marker();
+            return Outcome::Done;
+        }
         let saved = saved();
         let Some(target) = to_restore(o, &shown(), &saved) else {
             remove_marker();
@@ -544,6 +606,7 @@ mod tests {
         let o = Original {
             shown: wide(r"C:\Pictures\sea.jpg"),
             saved: wide(r"C:\Pictures\sea.jpg"),
+            switched_off: false,
         };
         let none = [];
         // Still hidden, nothing changed: the picture from before.
@@ -559,6 +622,7 @@ mod tests {
         let empty = Original {
             shown: Vec::new(),
             saved: Vec::new(),
+            switched_off: false,
         };
         assert_eq!(to_restore(&empty, &none, &none), None);
     }
@@ -568,9 +632,16 @@ mod tests {
         let o = Original {
             shown: wide(r"C:\Users\a\AppData\Roaming\Microsoft\Windows\Themes\TranscodedWallpaper"),
             saved: wide(r"C:\Pictures\sea.jpg"),
+            switched_off: false,
         };
         assert_eq!(why_back(&o, &o.saved), Back::Reapplied);
         assert_eq!(why_back(&o, &wide(r"C:\Pictures\hill.jpg")), Back::Chosen);
         assert_eq!(why_back(&o, &[]), Back::Chosen);
+    }
+
+    #[test]
+    fn a_marker_from_before_slideshows_reads() {
+        let o: Original = serde_json::from_str(r#"{"shown":[67],"saved":[67]}"#).unwrap();
+        assert!(!o.switched_off);
     }
 }

@@ -267,7 +267,9 @@ pub struct Active {
     downloads: PathBuf,
     // Host side.
     screen: Mutex<Option<ScreenHost>>,
-    monitor: std::sync::atomic::AtomicU32,
+    /// The monitor shared (0 = main screen); the screen host changes it when
+    /// the shared one goes away.
+    monitor: Arc<std::sync::atomic::AtomicU32>,
     #[cfg(windows)]
     input: Mutex<Option<peerdesk_input::Injector>>,
     /// Notices the person at this computer using the mouse or keyboard.
@@ -768,7 +770,7 @@ impl Core {
             node,
             downloads: self.settings.lock().unwrap().downloads(),
             screen: Mutex::new(None),
-            monitor: std::sync::atomic::AtomicU32::new(0),
+            monitor: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             #[cfg(windows)]
             input: Mutex::new(None),
             #[cfg(windows)]
@@ -1173,10 +1175,11 @@ impl Core {
                 #[cfg(windows)]
                 a.input.lock().unwrap().take();
                 let res = if s.granted().view {
-                    ScreenHost::start(s.clone(), req, !s.granted().control).map_err(|e| {
-                        tracing::warn!("screen sharing did not start: {e:#}");
-                        stop_reason::START_FAILED
-                    })
+                    ScreenHost::start(s.clone(), req, !s.granted().control, a.monitor.clone())
+                        .map_err(|e| {
+                            tracing::warn!("screen sharing did not start: {e:#}");
+                            stop_reason::START_FAILED
+                        })
                 } else {
                     Err(stop_reason::NOT_PERMITTED)
                 };
@@ -1824,8 +1827,13 @@ impl Active {
             return;
         }
         let mut guard = self.input.lock().unwrap();
+        let monitor = self.monitor.load(Ordering::Relaxed) as usize;
+        // The screen host moved to another monitor: input follows.
+        if guard.as_ref().is_some_and(|i| i.index() != monitor) {
+            guard.take();
+        }
         if guard.is_none() {
-            match peerdesk_input::Injector::new(self.monitor.load(Ordering::Relaxed) as usize) {
+            match peerdesk_input::Injector::new(monitor) {
                 Ok(i) => *guard = Some(i),
                 Err(e) => return tracing::warn!("remote input unavailable: {e:#}"),
             }

@@ -78,6 +78,9 @@ pub struct Capturer {
     control: Option<CaptureControl<Handler, BoxError>>,
     live: Arc<AtomicBool>,
     slot: Arc<FrameSlot>,
+    /// Windows' device name of the captured monitor (`\\.\DISPLAY1`), to
+    /// notice when it goes away (a laptop lid closed, a cable pulled).
+    device: Option<String>,
 }
 
 impl Capturer {
@@ -86,15 +89,31 @@ impl Capturer {
         Ok((Self::start_into(cfg, slot.clone())?, slot))
     }
 
-    /// Replace the running capture with one using `cfg` (e.g. cursor on/off),
-    /// feeding the same slot, so the consumer does not notice.
+    /// Replace the running capture with one using `cfg` (e.g. cursor on/off,
+    /// another monitor), feeding the same slot, so the consumer does not
+    /// notice. A slot the old capture closed when it ended opens again.
     pub fn restart(&mut self, cfg: CaptureConfig) -> Result<()> {
         let new = Self::start_into(cfg, self.slot.clone())?;
-        let old = std::mem::replace(self, new);
         // Stops the old capture; not "live" any more, so the slot stays open.
-        old.live.store(false, Ordering::Relaxed);
+        self.live.store(false, Ordering::Relaxed);
+        let old = std::mem::replace(self, new);
         drop(old);
+        self.slot.reopen();
         Ok(())
+    }
+
+    /// Is the captured monitor still part of the desktop? False once Windows
+    /// took it away; true when that can't be told.
+    pub fn is_present(&self) -> bool {
+        let Some(device) = &self.device else {
+            return true;
+        };
+        match Monitor::enumerate() {
+            Ok(list) => list
+                .iter()
+                .any(|m| m.device_name().is_ok_and(|d| &d == device)),
+            Err(_) => true,
+        }
     }
 
     fn start_into(cfg: CaptureConfig, slot: Arc<FrameSlot>) -> Result<Self> {
@@ -104,6 +123,7 @@ impl Capturer {
             Monitor::from_index(cfg.monitor)
                 .with_context(|| format!("monitor {} not found", cfg.monitor))?
         };
+        let device = monitor.device_name().ok();
         let live = Arc::new(AtomicBool::new(true));
         let interval = Duration::from_secs_f64(1.0 / f64::from(cfg.max_fps.clamp(1, 240)));
         let settings = Settings::new(
@@ -127,6 +147,7 @@ impl Capturer {
             control: Some(control),
             live,
             slot,
+            device,
         })
     }
 
