@@ -81,6 +81,13 @@
           </div>
         </header>
 
+        <div class="notice" id="version-notice" role="status" hidden>
+          <i data-icon="info" data-size="16"></i>
+          <span class="notice-text" id="version-notice-text"></span>
+          <button class="ghost small" id="version-notice-update"><i data-icon="refresh" data-size="14"></i><span data-i18n="set.checkUpdates"></span></button>
+          <button class="win-btn notice-close" id="version-notice-close" data-i18n-title="common.close"><i data-icon="x" data-size="14"></i></button>
+        </div>
+
         <div class="pages">
           <!-- Home -->
           <div class="page" id="page-home">
@@ -157,6 +164,8 @@
             </select>
           </label>
           <button class="pb" id="v-files" data-i18n-title="sess.files"><i data-icon="transfer" data-size="17"></i></button>
+          <button class="pb" id="v-shot"><i data-icon="camera" data-size="17"></i></button>
+          <button class="pb" id="v-record"><i data-icon="record" data-size="17"></i><span id="v-record-time" hidden></span></button>
           <button class="pb" id="v-full" data-i18n-title="sess.fullScreen"><i data-icon="expand" data-size="17"></i></button>
           <button class="pb" id="v-hide" data-i18n-title="sess.hideBar"><i data-icon="hide-down" data-size="17"></i></button>
           <button class="pb red" id="v-disconnect" data-i18n-title="common.disconnect"><i data-icon="power" data-size="17"></i></button>
@@ -335,6 +344,10 @@
               <div class="set-text"><strong data-i18n="set.hideWallpaper"></strong><p data-i18n="set.hideWallpaperHint"></p></div>
               <label class="switch"><input type="checkbox" id="s-wallpaper" /><span></span></label>
             </div>
+            <div class="set-row">
+              <div class="set-text"><strong data-i18n="set.protectView"></strong><p data-i18n="set.protectViewHint"></p></div>
+              <label class="switch"><input type="checkbox" id="s-protect" /><span></span></label>
+            </div>
           </div>
         </section>
 
@@ -347,6 +360,13 @@
               <div class="row">
                 <input id="s-downloads" spellcheck="false" />
                 <button class="ghost" id="s-open-downloads" data-i18n="common.open"></button>
+              </div>
+            </div>
+            <div class="set-row column">
+              <div class="set-text"><strong data-i18n="set.recordings"></strong><p data-i18n="set.recordingsHint"></p></div>
+              <div class="row">
+                <input id="s-recordings" spellcheck="false" />
+                <button class="ghost" id="s-open-recordings" data-i18n="common.open"></button>
               </div>
             </div>
             <div class="set-row">
@@ -515,6 +535,17 @@
       <div class="actions">
         <button class="ghost" id="f-reject" data-i18n="common.decline"></button>
         <button class="primary" id="f-accept" data-i18n="common.accept"></button>
+      </div>
+    </dialog>
+
+    <!-- The viewer wants to record this screen -->
+    <dialog id="record-dlg">
+      <div class="dlg-icon tint-red"><i data-icon="record"></i></div>
+      <h2 id="r-title"></h2>
+      <p class="muted" id="r-text"></p>
+      <div class="actions">
+        <button class="ghost" id="r-reject" data-i18n="common.decline"></button>
+        <button class="primary" id="r-accept" data-i18n="rec.allow"></button>
       </div>
     </dialog>
 

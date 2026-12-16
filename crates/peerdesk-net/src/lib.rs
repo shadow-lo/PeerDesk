@@ -45,7 +45,10 @@ pub use iroh::SecretKey;
 pub use peerdesk_proto::ALPN;
 pub use peerdesk_transfer::Transfer;
 pub use security::Security;
-pub use session::{APPROVAL_TIMEOUT, IncomingSession, PathInfo, PathKind, Rejected, Session};
+use session::Knock;
+pub use session::{
+    APPROVAL_TIMEOUT, IncomingRequest, IncomingSession, PathInfo, PathKind, Rejected, Session,
+};
 
 /// How long an approved peer has to show up on the session endpoint.
 const TICKET_TTL: Duration = Duration::from_secs(30);
@@ -140,9 +143,11 @@ impl Shared {
 
 /// Doorbell: runs the pre-approval handshake for each connection in its own
 /// task, then hands requests that passed the automatic checks to [`Node::accept`].
+/// Requests turned away for their version go to [`Node::incompatible`].
 #[derive(Clone)]
 struct DoorProtocol {
     tx: mpsc::Sender<IncomingSession>,
+    incompatible_tx: mpsc::Sender<NodeId>,
     shared: Arc<Shared>,
 }
 
@@ -156,14 +161,18 @@ impl ProtocolHandler for DoorProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let peer = connection.remote_id();
         match IncomingSession::handshake(connection, self.shared.clone()).await {
-            Ok(Some(incoming)) => {
+            Ok(Knock::Ready(incoming)) => {
                 // The session keeps its own clone, so the connection outlives this call.
                 self.tx
                     .send(incoming)
                     .await
                     .map_err(|_| AcceptError::from_err(std::io::Error::other("node shut down")))?;
             }
-            Ok(None) => {}
+            Ok(Knock::Incompatible) => {
+                // A full channel means reports pile up unread: drop this one.
+                let _ = self.incompatible_tx.try_send(peer);
+            }
+            Ok(Knock::Refused) => {}
             Err(e) => tracing::debug!("handshake with {} failed: {e:#}", peer.fmt_short()),
         }
         Ok(())
@@ -196,6 +205,7 @@ pub struct Node {
     door: Router,
     session: Router,
     incoming: Mutex<mpsc::Receiver<IncomingSession>>,
+    incompatible: Mutex<mpsc::Receiver<NodeId>>,
     shared: Arc<Shared>,
     transfer: Transfer,
 }
@@ -287,11 +297,13 @@ impl Node {
         )
         .await?;
         let (tx, rx) = mpsc::channel(8);
+        let (incompatible_tx, incompatible_rx) = mpsc::channel(8);
         let door = Router::builder(door)
             .accept(
                 ALPN,
                 DoorProtocol {
                     tx,
+                    incompatible_tx,
                     shared: shared.clone(),
                 },
             )
@@ -309,6 +321,7 @@ impl Node {
             door,
             session,
             incoming: Mutex::new(rx),
+            incompatible: Mutex::new(incompatible_rx),
             shared,
             transfer,
         })
@@ -376,6 +389,13 @@ impl Node {
     /// `None` once the node is shut down.
     pub async fn accept(&self) -> Option<IncomingSession> {
         self.incoming.lock().await.recv().await
+    }
+
+    /// Wait for the next request that was refused because the two versions do
+    /// not match and that would otherwise have been put to the user. `None`
+    /// once the node is shut down.
+    pub async fn incompatible(&self) -> Option<NodeId> {
+        self.incompatible.lock().await.recv().await
     }
 
     /// Gracefully close all connections and the transfer store.
@@ -450,6 +470,173 @@ mod tests {
         assert_eq!(node.port(), None);
         node.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two nodes that find each other without any relay, and the doorbell
+    /// connection from the second to the first.
+    async fn offline_pair(tag: &str) -> (Node, Node, Connection) {
+        let opts = NodeOptions {
+            relay: RelayChoice::Disabled,
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir().join(format!("peerdesk-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let host = Node::bind(SecretKey::generate(), &dir.join("a"), opts.clone())
+            .await
+            .unwrap();
+        let guest = Node::bind(SecretKey::generate(), &dir.join("b"), opts)
+            .await
+            .unwrap();
+        let conn = guest
+            .door
+            .endpoint()
+            .connect(host.door.endpoint().addr(), ALPN)
+            .await
+            .unwrap();
+        (host, guest, conn)
+    }
+
+    /// Knock with a hello of another protocol version and read the answer.
+    async fn knock_with_old_version(conn: &Connection) -> peerdesk_proto::ControlMessage {
+        use peerdesk_proto::{ControlMessage, PROTOCOL_VERSION};
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let hello = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION - 1,
+            app_version: String::new(),
+            requested: Permissions::FULL,
+            name: None,
+        };
+        session::write_msg(&mut send, &hello).await.unwrap();
+        let reply = session::read_msg(&mut recv).await.unwrap();
+        // The host closes after the answer; its report comes after that.
+        conn.closed().await;
+        reply
+    }
+
+    #[tokio::test]
+    async fn incompatible_request_is_refused_and_reported() {
+        use peerdesk_proto::{ControlMessage, RejectReason};
+        let (host, guest, conn) = offline_pair("incompat").await;
+        let reply = knock_with_old_version(&conn).await;
+        assert_eq!(
+            reply,
+            ControlMessage::Rejected {
+                reason: RejectReason::IncompatibleVersion
+            }
+        );
+        let peer = tokio::time::timeout(Duration::from_secs(5), host.incompatible())
+            .await
+            .expect("no report");
+        assert_eq!(peer, Some(guest.id()));
+        host.close().await;
+        guest.close().await;
+    }
+
+    #[tokio::test]
+    async fn incompatible_request_is_silent_when_only_known_devices_may_ask() {
+        use peerdesk_proto::{ControlMessage, RejectReason};
+        let (host, guest, conn) = offline_pair("incompat-restricted").await;
+        host.security().set_allowed(Some(Default::default()));
+        let reply = knock_with_old_version(&conn).await;
+        // Still the reason every old version can read.
+        assert_eq!(
+            reply,
+            ControlMessage::Rejected {
+                reason: RejectReason::IncompatibleVersion
+            }
+        );
+        let report = tokio::time::timeout(Duration::from_millis(500), host.incompatible()).await;
+        assert!(report.is_err(), "unexpected report: {report:?}");
+        host.close().await;
+        guest.close().await;
+    }
+
+    /// A full handshake between two relay-less nodes: (host, viewer, their sessions).
+    async fn session_pair(tag: &str) -> (Node, Node, Session, Session) {
+        let (host, guest, conn) = offline_pair(tag).await;
+        let (viewer, hosted) = tokio::join!(
+            session::client_handshake(conn, &guest.shared, None),
+            async {
+                let incoming = host.accept().await.expect("no request");
+                incoming.accept(Permissions::FULL, None).await
+            }
+        );
+        (host, guest, hosted.unwrap(), viewer.unwrap())
+    }
+
+    #[tokio::test]
+    async fn side_requests_are_answered_and_refused() {
+        use peerdesk_proto::SideRequest;
+        let (host, guest, hosted, viewer) = session_pair("side").await;
+        let asker = async {
+            let ask = |seq| SideRequest::ClipboardImage { seq };
+            let got = viewer.request(&ask(1), 1024).await.unwrap();
+            assert_eq!(got, vec![7u8; 300]);
+            // Too long for what the asker is willing to take.
+            assert!(viewer.request(&ask(2), 100).await.is_err());
+            // Refused.
+            assert!(viewer.request(&ask(3), 1024).await.is_err());
+        };
+        let answerer = async {
+            for _ in 0..3 {
+                let incoming = hosted.accept_request().await.expect("closed");
+                let SideRequest::ClipboardImage { seq } = incoming.request;
+                match seq {
+                    3 => incoming.refuse(),
+                    _ => incoming.answer(&[7u8; 300]).await.unwrap(),
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(asker, answerer)
+        })
+        .await
+        .expect("timed out");
+        hosted.close();
+        assert!(
+            viewer
+                .request(&SideRequest::ClipboardImage { seq: 4 }, 10)
+                .await
+                .is_err()
+        );
+        assert!(hosted.accept_request().await.is_none());
+        host.close().await;
+        guest.close().await;
+    }
+
+    /// A request that is too long or does not decode costs the peer only its
+    /// own stream; the next request is still served.
+    #[tokio::test]
+    async fn bad_side_requests_are_skipped() {
+        use peerdesk_proto::SideRequest;
+        let (host, guest, hosted, viewer) = session_pair("side-bad").await;
+        let junk = async {
+            for body in [vec![0x7fu8; 4], vec![1u8; 200]] {
+                let (mut send, mut recv) = viewer.conn.open_bi().await.unwrap();
+                let len = u32::try_from(body.len()).unwrap().to_le_bytes();
+                send.write_all(&len).await.unwrap();
+                send.write_all(&body).await.unwrap();
+                send.finish().unwrap();
+                assert!(recv.read_to_end(10).await.is_err());
+            }
+            viewer
+                .request(&SideRequest::ClipboardImage { seq: 9 }, 16)
+                .await
+                .unwrap()
+        };
+        let answerer = async {
+            let incoming = hosted.accept_request().await.expect("closed");
+            assert_eq!(incoming.request, SideRequest::ClipboardImage { seq: 9 });
+            incoming.answer(b"png").await.unwrap();
+        };
+        let (got, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(junk, answerer)
+        })
+        .await
+        .expect("timed out");
+        assert_eq!(got, b"png");
+        host.close().await;
+        guest.close().await;
     }
 
     /// A port nobody holds right now.

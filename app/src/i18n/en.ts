@@ -105,6 +105,8 @@ export const en = {
   "hist.view": "Seeing the screen",
   "hist.nothing": "none",
   "hist.unattended": "Connected without asking (unattended access).",
+  "hist.screenshot": "Screenshot taken",
+  "hist.recording": "Screen recording started",
   "hist.permsChanged": "Permissions changed: {list}",
   "hist.sent": "Sent",
   "hist.received": "Received",
@@ -214,8 +216,10 @@ export const en = {
   "conn.failed": "Couldn't connect: {e}",
   "conn.declined": "The other side declined the request.",
   "conn.rateLimited": "Too many attempts. Try again a bit later.",
-  "conn.incompatible": 
-    "The other side's PeerDesk version doesn't match. Both of you should update.",
+  "conn.incompatible":
+    "The connection cannot be made because the two versions do not match. Please make sure both sides use the latest version.",
+  "conn.incompatibleIncoming":
+    "A device tried to connect, but the two versions do not match. Please make sure both sides use the latest version.",
   "conn.notAllowed": "The other side only accepts requests from devices it knows.",
 
   // ----- Settings -----
@@ -300,6 +304,9 @@ export const en = {
   "set.mediaSub": "Picture, sound and keyboard during a connection.",
   "set.whileViewing": "While you view another device",
   "set.whileShared": "While someone is connected to this device",
+  "set.protectView": "Protect my screen from other programs",
+  "set.protectViewHint":
+    "If the person watching takes a screenshot or records with another program, or shares their screen in an app like Discord or Zoom, your screen shows up black. Turn it off to let it be seen.",
   "set.hideWallpaper": "Hide the wallpaper",
   "set.hideWallpaperHint":
     "Your desktop shows a plain background during the connection, and your wallpaper comes back when it ends. The other side sees a sharper picture and less data is sent. A slideshow pauses and comes back as it was; Windows Spotlight or a different wallpaper on each screen is left as it is.",
@@ -317,6 +324,8 @@ export const en = {
   "set.filesSub": "Incoming and outgoing file transfers.",
   "set.downloads": "Download folder",
   "set.downloadsHint": "If left empty: Downloads\\PeerDesk.",
+  "set.recordings": "Recordings folder",
+  "set.recordingsHint": "Screenshots and recordings. If left empty: Videos\\PeerDesk.",
   "set.uploadLimit": "Upload limit",
   "set.uploadLimitHint": "Mbit/s. 0 = unlimited.",
   "set.version": "Version {v} · protocol v{p}",
@@ -440,6 +449,10 @@ export const en = {
   "file.historyCleared": "Transfer history cleared.",
   "file.dragHint": "Drag the files you want to send onto the window.",
   "file.sendFailed": "Couldn't send: {e}",
+  "file.clipRecycled": "The files you cut were pasted on the other side. The originals are now in the Recycle Bin.",
+  "file.clipKept": "The files you cut were pasted on the other side, but not all originals could be moved to the Recycle Bin. They are still where they were.",
+  "file.clipTooMany": "Too many files on the clipboard to share. You can still send them by drag and drop.",
+  "file.clipPictureTooBig": "The copied picture is too big to share through the clipboard. You can still send it as a file.",
   "file.waiting": "Waiting for approval",
   "file.sending": "Sending…",
   "file.delivered": "Delivered",
@@ -497,6 +510,31 @@ export const en = {
   "bar.connected": "connected",
   "bar.seesAndControls": "sees your screen, can control it",
   "bar.sees": "sees your screen",
+
+  // ----- Screenshot and recording -----
+  "rec.shot": "Take a screenshot",
+  "rec.shotSaved": "Screenshot saved to the recordings folder.",
+  "rec.shotFailed": "Could not save the screenshot: {e}",
+  "rec.shotRefused": "The other side did not allow the screenshot.",
+  "rec.shotNoAnswer": "No answer to the screenshot request. The other side may have an older version.",
+  "rec.askShotTitle": "Allow a screenshot?",
+  "rec.askShotText": "{name} wants to take a screenshot of your screen. If you allow it, whatever is on your screen at that moment is saved as one picture.",
+  "rec.peerShot": "Screenshot taken",
+  "rec.noPicture": "No picture has arrived yet.",
+  "rec.start": "Record the screen",
+  "rec.asking": "Waiting for the other side's permission. Click to cancel.",
+  "rec.stop": "Stop recording",
+  "rec.refused": "The other side did not allow recording.",
+  "rec.noAnswer": "No answer to the recording request. The other side may have an older version.",
+  "rec.withdrawn": "The other side stopped the recording.",
+  "rec.saved": "Recording saved to the recordings folder.",
+  "rec.empty": "Stopped before a picture arrived; nothing was recorded.",
+  "rec.failed": "Recording error: {e}",
+  "rec.askTitle": "Allow your screen to be recorded?",
+  "rec.askText": "{name} wants to record your screen. If you share sound, it is recorded too. Nothing is recorded unless you allow it.",
+  "rec.allow": "Allow",
+  "rec.sign": "Recording",
+  "rec.peerStop": "The other side is recording your screen. Click to stop it.",
 
   // ----- Chat (both sides; kept only while connected) -----
   "chat.title": "Chat",
