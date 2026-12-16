@@ -1,11 +1,14 @@
 mod autostart;
 mod autoupdate;
 mod core;
+mod filesclip;
 mod history;
 mod i18n;
+mod imageclip;
 mod keygrab;
 mod logfile;
 mod settings;
+mod textclip;
 mod tray;
 mod wallpaper;
 

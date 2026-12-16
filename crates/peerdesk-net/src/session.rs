@@ -10,8 +10,8 @@ use iroh::{
     endpoint::{Connection, LocalTransportAddr, RecvStream, SendStream},
 };
 use peerdesk_proto::{
-    ControlMessage, PROTOCOL_VERSION, Permissions, RejectReason, SESSION_ALPN, SessionTicket,
-    clean_name,
+    ControlMessage, MAX_SIDE_REQUEST, PROTOCOL_VERSION, Permissions, RejectReason, SESSION_ALPN,
+    SessionTicket, SideRequest, clean_name,
 };
 use tokio::sync::{Mutex, oneshot};
 
@@ -20,6 +20,8 @@ use crate::{JoinedConn, NodeId, PendingTicket, Shared, TICKET_TTL};
 /// Upper bound for one control message; anything larger is a protocol error.
 const MAX_FRAME: usize = 64 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a peer has to send the request on a side stream it opened.
+const SIDE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// The host may be waiting for a human to click "accept". Public so that the
 /// host can drop a request a little after the requester stopped waiting for it.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -50,7 +52,7 @@ pub struct PathInfo {
 
 /// An approved peer session, running on the session endpoints.
 pub struct Session {
-    conn: Connection,
+    pub(crate) conn: Connection,
     send: Mutex<SendStream>,
     recv: Mutex<RecvStream>,
     granted: std::sync::Mutex<Permissions>,
@@ -70,7 +72,7 @@ pub(crate) async fn client_handshake(
         &mut send,
         &ControlMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
-            app_version: env!("CARGO_PKG_VERSION").into(),
+            app_version: String::new(),
             requested: Permissions::FULL,
             name,
         },
@@ -229,10 +231,18 @@ impl Session {
     /// Next control message, or `None` when the peer closed the session.
     pub async fn recv(&self) -> Result<Option<ControlMessage>> {
         let mut recv = self.recv.lock().await;
-        match read_msg(&mut recv).await {
-            Ok(m) => Ok(Some(m)),
-            Err(e) if is_closed(&e) => Ok(None),
-            Err(e) => Err(e),
+        loop {
+            match read_frame(&mut recv).await {
+                // A kind of message this version does not know is skipped, so
+                // newer peers can send new messages without breaking the session.
+                Ok(body) => {
+                    if let Some(m) = decode_known(&body) {
+                        return Ok(Some(m));
+                    }
+                }
+                Err(e) if is_closed(&e) => return Ok(None),
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -254,6 +264,42 @@ impl Session {
             Err(_) => return Ok(None),
         };
         Ok(Some(s.read_to_end(max).await?))
+    }
+
+    /// Ask the peer for something on a side stream of its own, so the bytes
+    /// cannot hold up control messages or video. Returns the answer, at most
+    /// `max` bytes (more is an error); a refused request is an error too.
+    /// There is no timeout in here: the caller sets one.
+    pub async fn request(&self, request: &SideRequest, max: usize) -> Result<Vec<u8>> {
+        let (mut send, mut recv) = self.conn.open_bi().await.context("open side stream")?;
+        write_msg_bytes(&mut send, &request.encode()?).await?;
+        send.finish()?;
+        recv.read_to_end(max)
+            .await
+            .context("peer refused the request or sent too much")
+    }
+
+    /// Next request the peer opened a side stream for. A stream whose request
+    /// is too long, late or does not decode is reset and skipped. `None` once
+    /// the connection is closed.
+    pub async fn accept_request(&self) -> Option<IncomingRequest> {
+        loop {
+            let (mut send, mut recv) = self.conn.accept_bi().await.ok()?;
+            match tokio::time::timeout(SIDE_REQUEST_TIMEOUT, read_side_request(&mut recv)).await {
+                Ok(Ok(request)) => {
+                    return Some(IncomingRequest {
+                        request,
+                        send,
+                        _recv: recv,
+                    });
+                }
+                other => {
+                    tracing::debug!("dropped a side stream: {:?}", other.err());
+                    let _ = send.reset(1u32.into());
+                    let _ = recv.stop(1u32.into());
+                }
+            }
+        }
     }
 
     /// Send an unreliable datagram (audio). Dropped silently when the path is
@@ -279,6 +325,30 @@ impl Session {
     }
 }
 
+/// A request the peer made on a side stream; see [`Session::accept_request`].
+pub struct IncomingRequest {
+    pub request: SideRequest,
+    send: SendStream,
+    /// Kept so the stream stays open until we answer.
+    _recv: RecvStream,
+}
+
+impl IncomingRequest {
+    /// Send the bytes and end the stream. Side streams yield to control
+    /// messages and video while they are busy.
+    pub async fn answer(mut self, bytes: &[u8]) -> Result<()> {
+        let _ = self.send.set_priority(-1);
+        self.send.write_all(bytes).await?;
+        self.send.finish()?;
+        Ok(())
+    }
+
+    /// Say no: the stream is reset, so the asker's [`Session::request`] fails.
+    pub fn refuse(mut self) {
+        let _ = self.send.reset(1u32.into());
+    }
+}
+
 /// A connection request that passed the version and allow-list checks; the
 /// host user decides whether to accept. Still relay-only at this point.
 pub struct IncomingSession {
@@ -287,15 +357,25 @@ pub struct IncomingSession {
     /// Kept so the stream stays open until we answer.
     _recv: RecvStream,
     shared: Arc<Shared>,
-    pub app_version: String,
     pub requested: Permissions,
     /// The requester's device name (cleaned), if it told us.
     pub name: Option<String>,
 }
 
+/// What came of a knock on the doorbell.
+pub(crate) enum Knock {
+    /// Passed the automatic checks; the host user decides.
+    Ready(IncomingSession),
+    /// Refused because the protocol versions differ, and the request would
+    /// otherwise have been put to the user: the app may want to say so.
+    Incompatible,
+    /// Refused, and nobody needs to hear about it.
+    Refused,
+}
+
 impl IncomingSession {
-    /// Read the hello and run the automatic checks. `Ok(None)` = refused.
-    pub(crate) async fn handshake(conn: Connection, shared: Arc<Shared>) -> Result<Option<Self>> {
+    /// Read the hello and run the automatic checks.
+    pub(crate) async fn handshake(conn: Connection, shared: Arc<Shared>) -> Result<Knock> {
         let (send, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.accept_bi())
             .await
             .context("peer did not open control stream")??;
@@ -304,7 +384,7 @@ impl IncomingSession {
             .context("peer did not send hello")??;
         let ControlMessage::Hello {
             protocol_version,
-            app_version,
+            app_version: _,
             requested,
             name,
         } = hello
@@ -317,7 +397,6 @@ impl IncomingSession {
             send,
             _recv: recv,
             shared,
-            app_version,
             requested,
             name: name.as_deref().and_then(clean_name),
         };
@@ -327,14 +406,23 @@ impl IncomingSession {
                 "{} speaks protocol v{protocol_version}, we speak v{PROTOCOL_VERSION}",
                 peer.fmt_short()
             );
-            return Ok(None);
+            // Every old version can decode this reason, so it is answered
+            // before anything else. The app only hears about requests that
+            // would have reached the user (a passed check also counts toward
+            // the rate limit, which bounds these reports).
+            let report = this.shared.security.check(peer).is_ok();
+            return Ok(if report {
+                Knock::Incompatible
+            } else {
+                Knock::Refused
+            });
         }
         if let Err(reason) = this.shared.security.check(peer) {
             tracing::info!("refused {}: {reason:?}", peer.fmt_short());
             this.reject(reason).await;
-            return Ok(None);
+            return Ok(Knock::Refused);
         }
-        Ok(Some(this))
+        Ok(Knock::Ready(this))
     }
 
     /// The requesting peer's permanent PeerDesk ID.
@@ -425,15 +513,49 @@ impl IncomingSession {
     }
 }
 
-async fn write_msg(send: &mut SendStream, msg: &ControlMessage) -> Result<()> {
-    let body = msg.encode()?;
+pub(crate) async fn write_msg(send: &mut SendStream, msg: &ControlMessage) -> Result<()> {
+    write_msg_bytes(send, &msg.encode()?).await
+}
+
+/// One length-prefixed frame from an already encoded body.
+async fn write_msg_bytes(send: &mut SendStream, body: &[u8]) -> Result<()> {
     let len = u32::try_from(body.len()).context("message too large")?;
     send.write_all(&len.to_le_bytes()).await?;
-    send.write_all(&body).await?;
+    send.write_all(body).await?;
     Ok(())
 }
 
-async fn read_msg(recv: &mut RecvStream) -> Result<ControlMessage> {
+/// The request at the start of a side stream, bounded by [`MAX_SIDE_REQUEST`].
+async fn read_side_request(recv: &mut RecvStream) -> Result<SideRequest> {
+    let mut len = [0u8; 4];
+    recv.read_exact(&mut len).await?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len > MAX_SIDE_REQUEST {
+        bail!("side request too long: {len} bytes");
+    }
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await?;
+    Ok(SideRequest::decode(&body)?)
+}
+
+/// Handshake messages: anything that does not decode is an error.
+pub(crate) async fn read_msg(recv: &mut RecvStream) -> Result<ControlMessage> {
+    Ok(ControlMessage::decode(&read_frame(recv).await?)?)
+}
+
+/// Decode a complete frame; one that does not decode is logged and dropped.
+fn decode_known(body: &[u8]) -> Option<ControlMessage> {
+    match ControlMessage::decode(body) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            tracing::debug!("skipping control message of {} bytes: {e}", body.len());
+            None
+        }
+    }
+}
+
+/// One length-prefixed frame, undecoded.
+async fn read_frame(recv: &mut RecvStream) -> Result<Vec<u8>> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await?;
     let len = u32::from_le_bytes(len) as usize;
@@ -442,7 +564,7 @@ async fn read_msg(recv: &mut RecvStream) -> Result<ControlMessage> {
     }
     let mut body = vec![0u8; len];
     recv.read_exact(&mut body).await?;
-    Ok(ControlMessage::decode(&body)?)
+    Ok(body)
 }
 
 fn is_closed(err: &anyhow::Error) -> bool {
@@ -479,6 +601,18 @@ fn is_local_path(local: Option<IpAddr>, remote: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_messages_are_skipped() {
+        let known = ControlMessage::Clipboard("hi".into()).encode().unwrap();
+        assert!(matches!(
+            decode_known(&known),
+            Some(ControlMessage::Clipboard(t)) if t == "hi"
+        ));
+        // A variant number no version has defined yet, and an empty frame.
+        assert!(decode_known(&[0x7f, 1, 2, 3]).is_none());
+        assert!(decode_known(&[]).is_none());
+    }
 
     #[test]
     fn local_paths() {

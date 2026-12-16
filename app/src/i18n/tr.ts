@@ -200,7 +200,10 @@ export const tr = {
   "conn.failed": "Bağlanılamadı: {e}",
   "conn.declined": "Karşı taraf isteği reddetti.",
   "conn.rateLimited": "Çok fazla deneme. Biraz sonra tekrar dene.",
-  "conn.incompatible": "Karşı tarafın PeerDesk sürümü uyumsuz. İkiniz de güncelleyin.",
+  "conn.incompatible":
+    "Sürüm uyuşmazlığı nedeniyle bağlantı kurulamıyor. Lütfen iki tarafta da en son sürümün kullanıldığından emin olun.",
+  "conn.incompatibleIncoming":
+    "Bir cihaz bağlanmak istedi, ancak sürüm uyuşmazlığı nedeniyle bağlantı kurulamadı. Lütfen iki tarafta da en son sürümün kullanıldığından emin olun.",
   "conn.notAllowed": "Karşı taraf sadece tanıdığı cihazlardan istek kabul ediyor.",
 
   // ----- Settings -----
@@ -417,6 +420,10 @@ export const tr = {
   "file.historyCleared": "Aktarım geçmişi temizlendi.",
   "file.dragHint": "Göndermek istediğin dosyaları pencereye sürükle.",
   "file.sendFailed": "Gönderilemedi: {e}",
+  "file.clipRecycled": "Kestiğin dosyalar karşı tarafa yapıştırıldı. Asılları Geri Dönüşüm Kutusu'na taşındı.",
+  "file.clipKept": "Kestiğin dosyalar karşı tarafa yapıştırıldı, ama asıllarının hepsi Geri Dönüşüm Kutusu'na taşınamadı. Taşınamayanlar yerinde duruyor.",
+  "file.clipTooMany": "Panodaki dosyalar ortak pano için çok fazla. Sürükleyip bırakarak gönderebilirsin.",
+  "file.clipPictureTooBig": "Kopyalanan resim ortak pano için çok büyük. Dosya olarak gönderebilirsin.",
   "file.waiting": "Onay bekleniyor",
   "file.sending": "Gönderiliyor…",
   "file.delivered": "Teslim edildi",

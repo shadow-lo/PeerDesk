@@ -29,8 +29,11 @@ use tauri::{
 };
 use tokio::sync::RwLock;
 
+use crate::filesclip::{self, ClipState, Job, Ours, Theirs};
 use crate::history::{Dir, Entry, FileState, Files, History, Outcome, What};
+use crate::imageclip::{self, ImageState, Outgoing};
 use crate::settings::Settings;
+use crate::textclip::{Reading, TextState};
 
 /// Offers that may wait for an answer at once (downloads still running
 /// count, they stay in `incoming` until done).
@@ -159,6 +162,26 @@ fn forget_incognito_files() {
     }
 }
 
+/// Where files fetched for a paste wait (a folder per announcement), next to
+/// the other local data. Nothing in it outlives the session.
+fn paste_dir() -> PathBuf {
+    identity::default_data_dir().join("paste")
+}
+
+/// Leftovers of a session that did not end well. A paste may still be reading
+/// a file, so what cannot go now goes at the next start.
+fn forget_paste_files() {
+    remove_folder(&paste_dir());
+}
+
+fn remove_folder(dir: &std::path::Path) {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::debug!("removing {}: {e}", dir.display()),
+    }
+}
+
 /// Enough of an ID to tell devices apart in the troubleshooting log.
 fn short(id: &str) -> String {
     id.chars().take(8).collect()
@@ -181,7 +204,6 @@ struct IncomingEvent {
     peer: String,
     /// The requester's device name, if it told us.
     name: Option<String>,
-    app_version: String,
     requested: Permissions,
 }
 
@@ -208,6 +230,8 @@ pub struct Core {
     pub history: Mutex<History>,
     /// Incognito mode: on while `Some`. Always off at start.
     incognito: Mutex<Option<Ghost>>,
+    /// When the version mismatch notice was last raised.
+    last_mismatch: Mutex<Option<Instant>>,
 }
 
 /// Host bar size (logical pixels).
@@ -329,17 +353,33 @@ pub struct Active {
     downloading: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
     next_offer: AtomicU64,
     clipboard: Mutex<ClipboardState>,
+    /// Held by the text poll from before it reads the clipboard until after it
+    /// compared (never while sending), and by a text from the peer while it
+    /// is put there: the two cannot interleave.
+    text_gate: tokio::sync::Mutex<()>,
     chat: Mutex<Chat>,
     /// What the viewer asked for; the host never grants more.
     requested: Permissions,
     /// Its entry in the history; 0 = not recorded (incognito).
     history: AtomicU64,
+    /// The session began through unattended access: nobody is at this
+    /// computer to answer questions, so file offers are taken as they come.
+    unattended: bool,
+    /// The shared file clipboard: what each side copied (filesclip.rs).
+    clip: Mutex<ClipState>,
+    /// The shared picture clipboard (imageclip.rs). Never held together with
+    /// `clip`, across an await, or while calling into the clipboard crate.
+    image: Mutex<ImageState>,
+    /// The turn to unpack a picture of the peer's: one at a time, however
+    /// many it announces.
+    image_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
 struct ClipboardState {
-    /// Last text we saw locally or set from the peer: not sent again.
-    last: String,
+    text: TextState,
+    /// Texts from the peer are numbered; only the latest is put on the clipboard.
+    received: u64,
 }
 
 impl Core {
@@ -350,6 +390,7 @@ impl Core {
         let _ = std::fs::remove_file(identity::default_config_dir().join("password"));
         // Left over if PeerDesk stopped while incognito; it starts off.
         forget_incognito_files();
+        forget_paste_files();
         Arc::new(Self {
             app,
             settings: Mutex::new(settings),
@@ -364,6 +405,7 @@ impl Core {
             cancel_connect: Mutex::new(None),
             history: Mutex::new(History::load()),
             incognito: Mutex::new(None),
+            last_mismatch: Mutex::new(None),
         })
     }
 
@@ -494,6 +536,14 @@ impl Core {
             }
         });
 
+        let me = self.clone();
+        let mismatch_node = node.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(peer) = mismatch_node.incompatible().await {
+                me.on_version_mismatch(&peer.to_string());
+            }
+        });
+
         let online = node.wait_online(Duration::from_secs(8)).await;
         let info = self.node_info_of(&node, online);
         tracing::info!("node {} up, online: {online}", short(&info.id));
@@ -620,6 +670,25 @@ impl Core {
             .ok_or_else(|| anyhow!("network is still starting"))
     }
 
+    /// A device asked to connect with a version we cannot talk to: tell the
+    /// user, at most once a minute, and never in the middle of a session.
+    fn on_version_mismatch(&self, peer: &str) {
+        if self.active.lock().unwrap().is_some() {
+            return;
+        }
+        {
+            let mut last = self.last_mismatch.lock().unwrap();
+            let now = Instant::now();
+            if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(60)) {
+                return;
+            }
+            *last = Some(now);
+        }
+        tracing::info!("{} asked to connect with another version", short(peer));
+        self.show_main();
+        self.emit("version-mismatch", ());
+    }
+
     fn on_incoming(self: &Arc<Self>, mut incoming: IncomingSession) {
         if self.active.lock().unwrap().is_some() {
             // One session at a time.
@@ -668,7 +737,6 @@ impl Core {
             request_id,
             peer: incoming.peer().to_string(),
             name: incoming.name.clone(),
-            app_version: incoming.app_version.clone(),
             requested: incoming.requested,
         };
         let gone = incoming.closed();
@@ -903,9 +971,14 @@ impl Core {
             downloading: Mutex::new(HashMap::new()),
             next_offer: AtomicU64::new(0),
             clipboard: Mutex::new(ClipboardState::default()),
+            text_gate: tokio::sync::Mutex::new(()),
             chat: Mutex::new(Chat::default()),
             requested,
             history: AtomicU64::new(0),
+            unattended,
+            clip: Mutex::new(ClipState::default()),
+            image: Mutex::new(ImageState::default()),
+            image_turn: Arc::new(tokio::sync::Mutex::new(())),
         });
         // One session at a time, claimed in one step: a second session that
         // got in alongside would run on unseen, outside the bar and the
@@ -983,6 +1056,10 @@ impl Core {
         }
         self.emit("session-started", info.clone());
 
+        self.start_file_clipboard(&active);
+        self.spawn_image_server(&active);
+        // Runs all session long; sends only while the clipboard permission is on.
+        self.spawn_clipboard_sync(&active);
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
             let reason = loop {
@@ -998,8 +1075,6 @@ impl Core {
             };
             me.end_session(&active, &reason).await;
         });
-        // Runs all session long; sends only while the clipboard permission is on.
-        self.spawn_clipboard_sync();
         Ok(info)
     }
 
@@ -1013,6 +1088,8 @@ impl Core {
         }
         tracing::info!("session ended: {reason}");
         self.note(active, |e| e.finish(reason));
+        self.clip_stop(active, true);
+        self.image_stop(active);
         // Asked first, so the picture comes back while the rest closes.
         let wallpaper =
             std::mem::take(&mut *active.wallpaper.lock().unwrap()).then(crate::wallpaper::restore);
@@ -1396,12 +1473,7 @@ impl Core {
             // Both sides.
             ControlMessage::Clipboard(text) => {
                 if s.granted().clipboard {
-                    a.clipboard.lock().unwrap().last = text.clone();
-                    tauri::async_runtime::spawn_blocking(move || {
-                        if let Ok(mut cb) = arboard::Clipboard::new() {
-                            let _ = cb.set_text(text);
-                        }
-                    });
+                    self.text_arrived(a, text);
                 }
             }
             ControlMessage::FileOffer(offer) => {
@@ -1432,12 +1504,31 @@ impl Core {
                         f.folder = a.downloads.display().to_string();
                         e.push(What::Files(f));
                     });
-                    // The question is asked in the main window.
-                    self.show_main();
-                    self.emit("file-offer", offer);
+                    if a.unattended && a.role == Role::Host {
+                        // Nobody is here to press Accept, and the window is
+                        // out of reach of remote input. The offer passed the
+                        // same checks; it goes the way an accepted one does,
+                        // and the window only shows it as accepted.
+                        let mut event = serde_json::to_value(&offer)?;
+                        event["auto"] = true.into();
+                        self.emit("file-offer", event);
+                        self.accept_files(a.clone(), offer, None).await?;
+                    } else {
+                        // The question is asked in the main window.
+                        self.show_main();
+                        self.emit("file-offer", offer);
+                    }
                 }
             }
             ControlMessage::FileAccept { id } => {
+                // The peer took up an offer made for a paste of ours.
+                let live = a.outgoing.lock().unwrap().contains_key(&id);
+                if live
+                    && let Some(o) = a.clip.lock().unwrap().ours.as_mut()
+                    && o.offer.as_ref().is_some_and(|f| f.id == id)
+                {
+                    o.accepted = true;
+                }
                 self.note_files(a, Dir::Out, id, FileState::Accepted);
                 self.emit("file-accepted", id);
             }
@@ -1465,17 +1556,46 @@ impl Core {
                 }
             }
             ControlMessage::FileDone { id } => {
-                if let Some(root) = a.outgoing.lock().unwrap().remove(&id) {
+                let live = a.outgoing.lock().unwrap().remove(&id);
+                if let Some(root) = live {
                     a.node.transfer().revoke(root);
+                    // The peer has all of what we announced (it accepted it
+                    // first): a cut may now go to the Recycle Bin.
+                    if let Some(o) = a.clip.lock().unwrap().ours.as_mut()
+                        && o.accepted
+                        && o.offer.as_ref().is_some_and(|f| f.id == id)
+                    {
+                        o.delivered = true;
+                    }
                 }
                 self.note_files(a, Dir::Out, id, FileState::Done);
                 self.emit("file-delivered", id);
             }
+            ControlMessage::ClipboardImage {
+                seq,
+                width,
+                height,
+                len,
+            } => self.image_announced(a, seq, width, height, len),
+            ControlMessage::ClipboardFiles { seq, cut, files } => {
+                self.clip_announced(a, seq, cut, files).await
+            }
+            ControlMessage::ClipboardFetch { seq } => self.clip_serve(a, seq).await?,
+            ControlMessage::ClipboardOffer { seq, offer } => {
+                self.clip_offer_arrived(a, seq, offer).await
+            }
+            ControlMessage::ClipboardPasted { seq } => self.clip_peer_pasted(a, seq).await,
             ControlMessage::Text(text) => self.on_chat(a, &text),
             ControlMessage::PermissionsChanged(p) if a.role == Role::Viewer => {
                 tracing::info!("permissions now {p:?}");
                 self.note(a, |e| e.push(What::Permissions { granted: p }));
                 s.set_granted(p);
+                if !filesclip::allowed(p) {
+                    self.clip_stop(a, false);
+                }
+                if !p.clipboard {
+                    self.image_stop(a);
+                }
                 if !p.control {
                     #[cfg(windows)]
                     a.key_grab.lock().unwrap().take();
@@ -1640,6 +1760,12 @@ impl Core {
             self.note(&a, |e| e.push(What::Permissions { granted: p }));
         }
         a.session.set_granted(p);
+        if !filesclip::allowed(p) {
+            self.clip_stop(&a, false);
+        }
+        if !p.clipboard {
+            self.image_stop(&a);
+        }
         if let Some(h) = a.screen.lock().unwrap().as_mut()
             && let Err(e) = h.set_cursor(!p.control || local_priority())
         {
@@ -1748,6 +1874,15 @@ impl Core {
             .transfer()
             .prepare(a.session.remote(), &paths)
             .await?;
+        let offer = self.register_offer(&a, &prepared);
+        let id = offer.id;
+        a.session.send(&ControlMessage::FileOffer(offer)).await?;
+        Ok(id)
+    }
+
+    /// Enter prepared files as an outgoing offer: its id, history, the UI and
+    /// the revoking when it ends are the same whatever message carries it.
+    fn register_offer(&self, a: &Arc<Active>, prepared: &peerdesk_transfer::Prepared) -> FileOffer {
         // Odd ids from the host, even from the viewer: a cancel for an offer
         // can never be mistaken for one going the other way.
         let n = a.next_offer.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1771,7 +1906,7 @@ impl Core {
             offer.files.len(),
             offer.total_bytes
         );
-        self.note(&a, |e| {
+        self.note(a, |e| {
             e.push(What::Files(Files::new(
                 Dir::Out,
                 id,
@@ -1780,8 +1915,7 @@ impl Core {
             )))
         });
         self.emit("file-sending", offer.clone());
-        a.session.send(&ControlMessage::FileOffer(offer)).await?;
-        Ok(id)
+        offer
     }
 
     pub async fn answer_files(self: &Arc<Self>, id: u64, accept: bool) -> Result<()> {
@@ -1798,13 +1932,30 @@ impl Core {
             self.note_files(&a, Dir::In, id, FileState::Declined);
             return a.session.send(&ControlMessage::FileCancel { id }).await;
         }
+        self.accept_files(a, offer, None).await?;
+        Ok(())
+    }
+
+    /// Say yes to a stored offer and download it (a person pressed Accept, or
+    /// the session takes offers by itself). The files go to the downloads
+    /// folder, or into `cache` (a paste of the shared clipboard: a private
+    /// folder, not presented as a place to look in). The task ends with
+    /// whether it worked.
+    async fn accept_files(
+        self: &Arc<Self>,
+        a: Arc<Active>,
+        offer: FileOffer,
+        cache: Option<PathBuf>,
+    ) -> Result<tauri::async_runtime::JoinHandle<bool>> {
+        let id = offer.id;
         a.session.send(&ControlMessage::FileAccept { id }).await?;
         self.note_files(&a, Dir::In, id, FileState::Accepted);
         let (stop_tx, stop) = tokio::sync::oneshot::channel();
         a.downloading.lock().unwrap().insert(id, stop_tx);
         let me = self.clone();
-        tauri::async_runtime::spawn(async move {
-            let res = me.download(&a, &offer, stop).await;
+        Ok(tauri::async_runtime::spawn(async move {
+            let dest = cache.clone().unwrap_or_else(|| a.downloads.clone());
+            let res = me.download(&a, &offer, stop, &dest).await;
             a.incoming.lock().unwrap().remove(&id);
             a.downloading.lock().unwrap().remove(&id);
             match res {
@@ -1812,14 +1963,23 @@ impl Core {
                     let _ = a.session.send(&ControlMessage::FileDone { id }).await;
                     me.note(&a, |e| {
                         if let Some(f) = e.files_mut(Dir::In, id) {
-                            f.saved(&paths);
+                            // Files in the paste folder are not for opening.
+                            if cache.is_none() {
+                                f.saved(&paths);
+                            }
                             f.set(FileState::Done);
                         }
                     });
                     me.emit(
                         "file-received",
-                        serde_json::json!({ "id": id, "paths": paths, "dir": a.downloads }),
+                        serde_json::json!({
+                            "id": id,
+                            "paths": paths,
+                            "dir": a.downloads,
+                            "paste": cache.is_some(),
+                        }),
                     );
+                    true
                 }
                 Err(e) => {
                     let _ = a.session.send(&ControlMessage::FileCancel { id }).await;
@@ -1834,10 +1994,10 @@ impl Core {
                             serde_json::json!({ "id": id, "error": format!("{e:#}") }),
                         );
                     }
+                    false
                 }
             }
-        });
-        Ok(())
+        }))
     }
 
     /// Stop one transfer from this side: `dir` "out" (we send) or "in" (we
@@ -1904,6 +2064,7 @@ impl Core {
         a: &Arc<Active>,
         offer: &FileOffer,
         stop: tokio::sync::oneshot::Receiver<()>,
+        dest: &std::path::Path,
     ) -> Result<Vec<PathBuf>> {
         let transfer = a.node.transfer();
         let root = Hash::from_bytes(offer.root);
@@ -1943,47 +2104,66 @@ impl Core {
         if !a.session.granted().file_transfer {
             return Err(Cancelled.into());
         }
-        transfer.export(root, &offered, &a.downloads).await
+        transfer.export(root, &offered, dest).await
     }
 
     // ----- clipboard -----
 
-    fn spawn_clipboard_sync(self: &Arc<Self>) {
-        let me = self.clone();
+    /// A text from the peer. Put on the clipboard in a task of its own (it
+    /// waits for the poll to finish a reading); only the latest one counts.
+    fn text_arrived(&self, a: &Arc<Active>, text: String) {
+        let number = {
+            let mut c = a.clipboard.lock().unwrap();
+            c.received += 1;
+            c.received
+        };
+        // A text is newer than a picture still on its way.
+        {
+            let mut s = a.image.lock().unwrap();
+            s.last = None;
+            let old = s.give_up_fetch();
+            drop(s);
+            abort_all(old);
+        }
+        let a = a.clone();
         tauri::async_runtime::spawn(async move {
-            // Only changes made during the session are shared, not whatever
-            // was on the clipboard before.
-            let initial = tauri::async_runtime::spawn_blocking(|| {
-                arboard::Clipboard::new().ok()?.get_text().ok()
+            let _gate = a.text_gate.lock().await;
+            if a.clipboard.lock().unwrap().received != number {
+                return;
+            }
+            let copy = text.clone();
+            let put = tauri::async_runtime::spawn_blocking(move || {
+                arboard::Clipboard::new()
+                    .and_then(|mut cb| cb.set_text(copy))
+                    .is_ok()
             })
             .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-            if let Ok(a) = me.active() {
-                a.clipboard.lock().unwrap().last = initial;
+            .unwrap_or(false);
+            if put {
+                a.clipboard.lock().unwrap().text.received(text);
             }
-            loop {
-                tokio::time::sleep(Duration::from_millis(700)).await;
-                let Ok(a) = me.active() else { break };
-                let text = tauri::async_runtime::spawn_blocking(|| {
-                    arboard::Clipboard::new().ok()?.get_text().ok()
-                })
-                .await
-                .ok()
-                .flatten();
-                let Some(text) = text else { continue };
-                // Large clipboards (e.g. a whole document) stay local.
-                if text.is_empty() || text.len() > 60_000 {
-                    continue;
-                }
-                let changed = {
-                    let mut cb = a.clipboard.lock().unwrap();
-                    let changed = cb.last != text;
-                    cb.last.clone_from(&text);
-                    changed
+        });
+    }
+
+    fn spawn_clipboard_sync(self: &Arc<Self>, a: &Arc<Active>) {
+        let me = self.clone();
+        let a = a.clone();
+        tauri::async_runtime::spawn(async move {
+            // The first reading that works is the starting point: only changes
+            // made during the session are shared, not whatever was on the
+            // clipboard before.
+            while me.is_current(&a) {
+                let text = {
+                    let _gate = a.text_gate.lock().await;
+                    let reading = tauri::async_runtime::spawn_blocking(read_text)
+                        .await
+                        .unwrap_or(Reading::Unknown);
+                    a.clipboard.lock().unwrap().text.observe(reading)
                 };
-                if changed
+                if text.is_some() {
+                    a.image.lock().unwrap().last = None;
+                }
+                if let Some(text) = text
                     && a.session.granted().clipboard
                     && a.session
                         .send(&ControlMessage::Clipboard(text))
@@ -1992,8 +2172,1024 @@ impl Core {
                 {
                     break;
                 }
+                tokio::time::sleep(Duration::from_millis(700)).await;
             }
         });
+    }
+}
+
+/// One look at the text on the clipboard.
+fn read_text() -> Reading {
+    match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+        Ok(text) => Reading::Text(text),
+        Err(arboard::Error::ContentNotAvailable) => Reading::NoText,
+        Err(_) => Reading::Unknown,
+    }
+}
+
+/// Remove what is in the paste folder now (listed here, removed in the
+/// background: a session that begins meanwhile makes folders of its own).
+fn remove_paste_folders() {
+    let Ok(entries) = std::fs::read_dir(paste_dir()) else {
+        return;
+    };
+    let folders: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        for folder in folders {
+            remove_folder(&folder);
+        }
+    });
+}
+// ----- shared file clipboard -----
+
+/// What the clipboard thread tells us. It holds the session weakly: the
+/// session owns the clipboard, not the other way round.
+struct ClipEvents {
+    core: std::sync::Weak<Core>,
+    active: std::sync::Weak<Active>,
+}
+
+impl ClipEvents {
+    fn session(&self) -> Option<(Arc<Core>, Arc<Active>)> {
+        Some((self.core.upgrade()?, self.active.upgrade()?))
+    }
+}
+
+impl peerdesk_clipboard::Events for ClipEvents {
+    fn copied(&self, copied: peerdesk_clipboard::Copied) {
+        // On the clipboard thread: nothing to wait for here.
+        if let Some((core, a)) = self.session() {
+            core.image_local_change(&a);
+            tauri::async_runtime::spawn(async move { core.clip_copied(&a, copied).await });
+        }
+    }
+
+    fn replaced(&self) {
+        if let Some((core, a)) = self.session() {
+            core.image_local_change(&a);
+            tauri::async_runtime::spawn(async move { core.clip_replaced(&a).await });
+        }
+    }
+
+    fn fetch(&self, id: u64) -> Result<PathBuf> {
+        let (core, a) = self.session().context("the session is over")?;
+        tauri::async_runtime::block_on(core.clip_fetch(&a, id))
+    }
+
+    fn pasted(&self, id: u64, moved: bool) {
+        if let Some((core, a)) = self.session() {
+            tauri::async_runtime::spawn(async move { core.clip_pasted_here(&a, id, moved).await });
+        }
+    }
+
+    fn picture(&self, picture: peerdesk_clipboard::Picture) {
+        // Numbered and kept here, in order with the `replaced` that came just
+        // before. One task encodes, however fast pictures are copied.
+        if let Some((core, a)) = self.session() {
+            let start = a.image.lock().unwrap().copied(picture);
+            if start {
+                tauri::async_runtime::spawn(async move { core.image_encode(&a).await });
+            }
+        }
+    }
+
+    fn picture_too_big(&self) {
+        if let Some((core, a)) = self.session() {
+            core.image_too_big(&a);
+        }
+    }
+}
+
+impl Core {
+    /// Start the clipboard thread of a new session (both roles). Files that
+    /// were on the clipboard before are not shared, as with text.
+    fn start_file_clipboard(self: &Arc<Self>, a: &Arc<Active>) {
+        let jobs = filesclip::Jobs::new();
+        a.clip.lock().unwrap().jobs = Some(jobs.clone());
+        let events = Arc::new(ClipEvents {
+            core: Arc::downgrade(self),
+            active: Arc::downgrade(a),
+        });
+        let active = Arc::downgrade(a);
+        tauri::async_runtime::spawn(async move {
+            let started = tauri::async_runtime::spawn_blocking(move || {
+                let files = peerdesk_clipboard::ClipFiles::start(events)?;
+                files.watch_pictures(imageclip::limits());
+                Ok::<_, anyhow::Error>(files)
+            })
+            .await;
+            let files = match started {
+                Ok(Ok(files)) => Some(Arc::new(files)),
+                Ok(Err(e)) => {
+                    tracing::warn!("the shared file clipboard is not available: {e:#}");
+                    None
+                }
+                Err(_) => None,
+            };
+            // One job at a time; only the latest one waits (see `Jobs`).
+            while let Some(job) = jobs.next().await {
+                let Some(files) = files.clone() else { continue };
+                if let Job::Picture {
+                    number,
+                    png,
+                    pixels,
+                } = job
+                {
+                    let Some(a) = active.upgrade() else { continue };
+                    // A newer announcement, a text or a permission change may
+                    // have come while this one waited.
+                    if a.image.lock().unwrap().incoming != number {
+                        continue;
+                    }
+                    let size = (pixels.width, pixels.height);
+                    let put = tauri::async_runtime::spawn_blocking(move || {
+                        files.set_picture(png, pixels)
+                    })
+                    .await;
+                    match put {
+                        Ok(Ok(())) => tracing::info!(
+                            "the peer's picture is on the clipboard ({}x{})",
+                            size.0,
+                            size.1
+                        ),
+                        Ok(Err(e)) => {
+                            tracing::warn!("putting the peer's picture on the clipboard: {e:#}");
+                            let mut s = a.image.lock().unwrap();
+                            if s.incoming == number {
+                                s.last = None;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    tokio::time::sleep(filesclip::JOB_GAP).await;
+                    continue;
+                }
+                let _ = tauri::async_runtime::spawn_blocking(move || match job {
+                    Job::Offer {
+                        id,
+                        files: list,
+                        cut,
+                    } => {
+                        let list = list
+                            .into_iter()
+                            .map(|f| peerdesk_clipboard::RemoteFile {
+                                name: f.name,
+                                size: f.size,
+                            })
+                            .collect();
+                        if let Err(e) = files.offer(id, list, cut) {
+                            tracing::warn!("putting files on the clipboard: {e:#}");
+                        }
+                    }
+                    Job::Clear => files.clear(),
+                    Job::Picture { .. } => {}
+                })
+                .await;
+                // Never two jobs closer than this: a peer that announces in a
+                // flood cannot hammer the clipboard.
+                tokio::time::sleep(filesclip::JOB_GAP).await;
+            }
+            // The session is over; dropping the handle waits for the thread.
+            if let Some(files) = files {
+                let _ = tauri::async_runtime::spawn_blocking(move || drop(files)).await;
+            }
+        });
+    }
+
+    fn clip_job(&self, a: &Active, job: Job) {
+        // Files or nothing take the clipboard from a shared picture.
+        if !matches!(job, Job::Picture { .. }) {
+            a.image.lock().unwrap().last = None;
+        }
+        if let Some(jobs) = &a.clip.lock().unwrap().jobs {
+            jobs.put(job);
+        }
+    }
+
+    /// Forget both announcements and take ours off the clipboard: a needed
+    /// permission went away (`end` false) or the session is over. Pastes
+    /// waiting for an offer fail first, since a blocked paste keeps the
+    /// clipboard thread busy.
+    fn clip_stop(&self, a: &Active, end: bool) {
+        let caches = {
+            let mut c = a.clip.lock().unwrap();
+            c.fetching.clear();
+            c.ours = None;
+            // A listing still running is given up.
+            c.last_seq = c.last_seq.wrapping_add(1);
+            if let Some(jobs) = &c.jobs {
+                jobs.put(Job::Clear);
+                if end {
+                    jobs.close();
+                }
+            }
+            c.take_caches()
+        };
+        for folder in caches {
+            remove_cache(Some(folder));
+        }
+        if end {
+            // One session at a time: whatever is in there is this session's.
+            remove_paste_folders();
+        }
+    }
+
+    /// The user copied or cut files here.
+    async fn clip_copied(self: &Arc<Self>, a: &Arc<Active>, copied: peerdesk_clipboard::Copied) {
+        if filesclip::current_mode() == filesclip::Mode::ReceiveOnly || !self.is_current(a) {
+            return;
+        }
+        // What the clipboard holds now is ours: the peer's files are gone from it.
+        let gone = a.clip.lock().unwrap().set_theirs(None);
+        remove_cache(gone);
+        if !filesclip::allowed(a.session.granted()) {
+            return;
+        }
+        // Numbered before the (slow) listing, so a later copy always wins.
+        let seq = {
+            let mut c = a.clip.lock().unwrap();
+            c.last_seq = c.last_seq.wrapping_add(1);
+            c.last_seq
+        };
+        let paths = copied.paths.clone();
+        let listing = tauri::async_runtime::spawn_blocking(move || {
+            peerdesk_transfer::list_limited(&paths, peerdesk_proto::MAX_CLIP_FILES)
+        })
+        .await;
+        let files: Vec<FileEntry> = match listing {
+            Ok(Ok(peerdesk_transfer::Listing::Files(files))) => files
+                .into_iter()
+                .map(|e| FileEntry {
+                    name: e.name,
+                    size: e.size,
+                })
+                .collect(),
+            Ok(Ok(peerdesk_transfer::Listing::TooMany)) => {
+                self.emit("file-clip-too-many", ());
+                return;
+            }
+            Ok(Err(e)) => return tracing::debug!("copied files not shared: {e:#}"),
+            Err(_) => return,
+        };
+        if files.is_empty() {
+            return;
+        }
+        let Some(msg) = filesclip::announcement(seq, copied.cut, files.clone()) else {
+            // The names alone are more than one message holds.
+            self.emit("file-clip-too-many", ());
+            return;
+        };
+        {
+            let mut c = a.clip.lock().unwrap();
+            if c.last_seq != seq || !self.is_current(a) || !filesclip::allowed(a.session.granted())
+            {
+                return;
+            }
+            c.ours = Some(Ours {
+                seq,
+                cut: copied.cut,
+                paths: copied.paths,
+                files,
+                offer: None,
+                preparing: false,
+                accepted: false,
+                delivered: false,
+                recycled: false,
+                prepares: 0,
+            });
+        }
+        a.image.lock().unwrap().last = None;
+        tracing::info!("announced copied files (number {seq})");
+        if let Err(e) = a.session.send(&msg).await {
+            tracing::debug!("announcing copied files: {e:#}");
+        }
+    }
+
+    /// The peer announced what it copied.
+    async fn clip_announced(&self, a: &Arc<Active>, seq: u32, cut: bool, files: Vec<FileEntry>) {
+        if !filesclip::allowed(a.session.granted()) {
+            return;
+        }
+        if files.is_empty() {
+            // Taken back.
+            let gone = a.clip.lock().unwrap().set_theirs(None);
+            remove_cache(gone);
+            self.clip_job(a, Job::Clear);
+            return;
+        }
+        if let Err(why) = filesclip::check_announcement(&files) {
+            tracing::warn!("ignored the peer's copied files: {why}");
+            return;
+        }
+        // Newer than a picture still on its way.
+        let old = {
+            let mut s = a.image.lock().unwrap();
+            s.give_up_fetch()
+        };
+        abort_all(old);
+        let put = filesclip::current_mode() != filesclip::Mode::SendOnly;
+        let gone = {
+            let mut c = a.clip.lock().unwrap();
+            let gone = c.set_theirs(Some(Theirs {
+                seq,
+                cut,
+                files: files.clone(),
+                cache: None,
+                pasted_sent: false,
+            }));
+            if put {
+                // Their files take our clipboard: ours are no longer on it,
+                // and a listing still running is given up. The peer is not
+                // told; a fetch for ours now finds nothing.
+                c.ours = None;
+                c.last_seq = c.last_seq.wrapping_add(1);
+            }
+            gone
+        };
+        remove_cache(gone);
+        if put {
+            self.clip_job(
+                a,
+                Job::Offer {
+                    id: u64::from(seq),
+                    files,
+                    cut,
+                },
+            );
+        }
+    }
+
+    /// The peer pasted what it announced: offer the files. Only decides here;
+    /// hashing the files can take minutes, and the session loop that calls
+    /// this must keep serving everything else meanwhile.
+    async fn clip_serve(self: &Arc<Self>, a: &Arc<Active>, seq: u32) -> Result<()> {
+        if !filesclip::allowed(a.session.granted()) {
+            return Ok(());
+        }
+        enum Plan {
+            Refuse,
+            Resend(FileOffer),
+            Wait,
+            Prepare(Vec<PathBuf>, Vec<FileEntry>),
+        }
+        let plan = {
+            let mut c = a.clip.lock().unwrap();
+            if !filesclip::may_fetch(c.ours.as_ref(), seq) {
+                Plan::Refuse
+            } else {
+                let o = c.ours.as_mut().expect("checked above");
+                match &o.offer {
+                    // `clip` first, then `outgoing`: never the other way round.
+                    Some(offer) if a.outgoing.lock().unwrap().contains_key(&offer.id) => {
+                        Plan::Resend(offer.clone())
+                    }
+                    _ if o.preparing => Plan::Wait,
+                    _ if !filesclip::may_prepare(o) => Plan::Refuse,
+                    _ => {
+                        o.preparing = true;
+                        o.prepares += 1;
+                        Plan::Prepare(o.paths.clone(), o.files.clone())
+                    }
+                }
+            }
+        };
+        let offer = match plan {
+            Plan::Wait => return Ok(()),
+            Plan::Refuse => None,
+            Plan::Resend(offer) => Some(offer),
+            Plan::Prepare(paths, announced) => {
+                let (me, a) = (self.clone(), a.clone());
+                tauri::async_runtime::spawn(async move {
+                    me.clip_prepare_and_offer(&a, seq, &paths, &announced).await;
+                });
+                return Ok(());
+            }
+        };
+        a.session
+            .send(&ControlMessage::ClipboardOffer { seq, offer })
+            .await
+    }
+
+    /// Prepare the announced files like `send_files` does, enter them as an
+    /// outgoing offer if they are still what was announced, and answer.
+    async fn clip_prepare_and_offer(
+        &self,
+        a: &Arc<Active>,
+        seq: u32,
+        paths: &[PathBuf],
+        announced: &[FileEntry],
+    ) {
+        let offer = self.clip_prepare(a, seq, paths, announced).await;
+        if let Some(o) = a
+            .clip
+            .lock()
+            .unwrap()
+            .ours
+            .as_mut()
+            .filter(|o| o.seq == seq)
+        {
+            o.preparing = false;
+            o.offer = offer.clone();
+            o.accepted = false;
+        }
+        if let Err(e) = a
+            .session
+            .send(&ControlMessage::ClipboardOffer { seq, offer })
+            .await
+        {
+            tracing::debug!("answering a paste: {e:#}");
+        }
+    }
+
+    async fn clip_prepare(
+        &self,
+        a: &Arc<Active>,
+        seq: u32,
+        paths: &[PathBuf],
+        announced: &[FileEntry],
+    ) -> Option<FileOffer> {
+        let prepared = match a.node.transfer().prepare(a.session.remote(), paths).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("copied files cannot be offered: {e:#}");
+                return None;
+            }
+        };
+        let listed: Vec<FileEntry> = prepared
+            .entries
+            .iter()
+            .map(|e| FileEntry {
+                name: e.name.clone(),
+                size: e.size,
+            })
+            .collect();
+        let current = filesclip::may_fetch(a.clip.lock().unwrap().ours.as_ref(), seq)
+            && filesclip::allowed(a.session.granted())
+            && self.is_current(a);
+        if !current || !filesclip::same_files(announced, &listed) {
+            tracing::warn!("copied files changed since they were announced");
+            a.node.transfer().revoke(prepared.root);
+            return None;
+        }
+        Some(self.register_offer(a, &prepared))
+    }
+
+    /// The peer's answer to our fetch.
+    async fn clip_offer_arrived(&self, a: &Arc<Active>, seq: u32, offer: Option<FileOffer>) {
+        if !filesclip::allowed(a.session.granted()) {
+            return;
+        }
+        let waiting = a.clip.lock().unwrap().fetching.remove(&seq);
+        match (waiting, offer) {
+            (Some(tx), offer) => {
+                let _ = tx.send(offer);
+            }
+            // Nobody asked: it is not taken.
+            (None, Some(offer)) => {
+                tracing::debug!("an offer nobody asked for");
+                let _ = a
+                    .session
+                    .send(&ControlMessage::FileCancel { id: offer.id })
+                    .await;
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Somebody pastes the peer's files here: ask for them, take the offer
+    /// and return the folder they were saved in. Runs on a worker thread of
+    /// the clipboard crate, so it may take as long as the transfer does.
+    async fn clip_fetch(self: &Arc<Self>, a: &Arc<Active>, id: u64) -> Result<PathBuf> {
+        let seq = u32::try_from(id).context("not an announcement of the peer")?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut c = a.clip.lock().unwrap();
+            anyhow::ensure!(filesclip::allowed(a.session.granted()), "not permitted");
+            anyhow::ensure!(
+                c.theirs.as_ref().is_some_and(|t| t.seq == seq),
+                "the announcement is gone"
+            );
+            c.fetching.insert(seq, tx);
+        }
+        let result = self.clip_receive(a, seq, rx).await;
+        a.clip.lock().unwrap().fetching.remove(&seq);
+        result
+    }
+
+    async fn clip_receive(
+        self: &Arc<Self>,
+        a: &Arc<Active>,
+        seq: u32,
+        rx: tokio::sync::oneshot::Receiver<Option<FileOffer>>,
+    ) -> Result<PathBuf> {
+        a.session
+            .send(&ControlMessage::ClipboardFetch { seq })
+            .await?;
+        let answer = tokio::select! {
+            r = tokio::time::timeout(filesclip::OFFER_WAIT, rx) => r,
+            _ = a.session.closed() => bail!("peer disconnected"),
+        };
+        let offer = match answer {
+            Err(_) => bail!("the peer did not answer"),
+            Ok(Err(_)) => bail!("the paste was called off"),
+            Ok(Ok(None)) => bail!("the peer cannot send these files"),
+            Ok(Ok(Some(offer))) => offer,
+        };
+        anyhow::ensure!(filesclip::allowed(a.session.granted()), "not permitted");
+        // The same door as an ordinary offer (not its waiting limit), and it
+        // must be the files that were announced. (`clip` first, then `incoming`.)
+        let verdict = {
+            let mut c = a.clip.lock().unwrap();
+            match c.theirs.as_mut().filter(|t| t.seq == seq) {
+                None => Err("the announcement is gone"),
+                Some(t) => {
+                    let mut incoming = a.incoming.lock().unwrap();
+                    check_offer(&offer, 0, incoming.contains_key(&offer.id))
+                        .and_then(|()| {
+                            if filesclip::same_files(&t.files, &offer.files) {
+                                Ok(())
+                            } else {
+                                Err("not the files announced")
+                            }
+                        })
+                        .map(|()| {
+                            incoming.insert(offer.id, offer.clone());
+                            let folder = paste_folder(seq);
+                            t.cache = Some(folder.clone());
+                            folder
+                        })
+                }
+            }
+        };
+        let folder = match verdict {
+            Ok(folder) => folder,
+            Err(why) => {
+                tracing::warn!("turned down the offer for pasted files {}: {why}", offer.id);
+                let _ = a
+                    .session
+                    .send(&ControlMessage::FileCancel { id: offer.id })
+                    .await;
+                bail!(why);
+            }
+        };
+        // From here on the download runs to its end, even if the peer
+        // announces something else meanwhile (the folder is then only retired).
+        let result = self.clip_download(a, offer, &folder).await;
+        if result.is_err() {
+            a.clip.lock().unwrap().forget_cache(&folder);
+            remove_cache(Some(folder.clone()));
+        }
+        result.map(|()| folder)
+    }
+
+    async fn clip_download(
+        self: &Arc<Self>,
+        a: &Arc<Active>,
+        offer: FileOffer,
+        folder: &std::path::Path,
+    ) -> Result<()> {
+        let id = offer.id;
+        let started = async {
+            tokio::fs::create_dir_all(folder)
+                .await
+                .context("creating the folder for pasted files")?;
+            // Shown like an accepted offer; nobody is asked, and the folder
+            // is not presented as a place to open.
+            self.note(a, |e| {
+                e.push(What::Files(Files::new(
+                    Dir::In,
+                    id,
+                    &offer.files,
+                    offer.total_bytes,
+                )))
+            });
+            let mut event = serde_json::to_value(&offer)?;
+            event["auto"] = true.into();
+            self.emit("file-offer", event);
+            self.accept_files(a.clone(), offer, Some(folder.to_path_buf()))
+                .await
+        }
+        .await;
+        let task = match started {
+            Ok(task) => task,
+            Err(e) => {
+                a.incoming.lock().unwrap().remove(&id);
+                return Err(e);
+            }
+        };
+        anyhow::ensure!(task.await.unwrap_or(false), "the files did not arrive");
+        // Switched off, or the session over, while it ran: nothing is handed over.
+        anyhow::ensure!(
+            filesclip::allowed(a.session.granted()) && self.is_current(a),
+            "not permitted any more"
+        );
+        Ok(())
+    }
+
+    /// A paste of the peer's files ended well here.
+    async fn clip_pasted_here(&self, a: &Arc<Active>, id: u64, moved: bool) {
+        let Ok(seq) = u32::try_from(id) else { return };
+        if !moved || !filesclip::allowed(a.session.granted()) {
+            return;
+        }
+        let tell = {
+            let mut c = a.clip.lock().unwrap();
+            match c.theirs.as_mut() {
+                Some(t) if t.seq == seq && t.cut && !t.pasted_sent => {
+                    t.pasted_sent = true;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if tell
+            && let Err(e) = a
+                .session
+                .send(&ControlMessage::ClipboardPasted { seq })
+                .await
+        {
+            tracing::debug!("telling that a cut was pasted: {e:#}");
+        }
+    }
+
+    /// The peer pasted our cut: the originals go to the Recycle Bin. This
+    /// deletes on the peer's say-so, so `may_recycle` holds every condition
+    /// (the announcement we still hold, a cut, an offer the peer accepted and
+    /// then reported done, and not done before), and it happens once.
+    ///
+    /// What these conditions cannot rule out: a peer that lies can make a cut
+    /// go to the Recycle Bin without keeping the files. Nothing is ever
+    /// deleted for good: it can be taken back out of the bin.
+    async fn clip_peer_pasted(self: &Arc<Self>, a: &Arc<Active>, seq: u32) {
+        if !filesclip::allowed(a.session.granted()) {
+            return;
+        }
+        let paths = {
+            let mut c = a.clip.lock().unwrap();
+            if filesclip::may_recycle(c.ours.as_ref(), seq) {
+                c.ours.as_mut().map(|o| {
+                    o.recycled = true;
+                    o.paths.clone()
+                })
+            } else {
+                None
+            }
+        };
+        let Some(paths) = paths else {
+            tracing::debug!("ignored a pasted note for number {seq}");
+            return;
+        };
+        // Moving can take a while: not on the session loop.
+        let (me, a) = (self.clone(), a.clone());
+        tauri::async_runtime::spawn(async move {
+            tracing::info!(
+                "the peer pasted a cut: moving {} item(s) to the Recycle Bin",
+                paths.len()
+            );
+            let moved =
+                tauri::async_runtime::spawn_blocking(move || peerdesk_clipboard::recycle(&paths))
+                    .await;
+            let ok = match moved {
+                Ok(Ok(())) => {
+                    tracing::info!("the cut files are in the Recycle Bin");
+                    true
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("moving the cut files to the Recycle Bin: {e:#}");
+                    false
+                }
+                Err(e) => {
+                    tracing::warn!("moving the cut files to the Recycle Bin: {e}");
+                    false
+                }
+            };
+            me.emit("file-clip-recycled", serde_json::json!({ "ok": ok }));
+            // Tried once: what we announced is spent, so the peer is told so.
+            me.clip_withdraw(&a, Some(seq)).await;
+        });
+    }
+
+    /// The clipboard now holds something that is not ours to share (text, a
+    /// picture, nothing...): our announcement is gone from it.
+    async fn clip_replaced(&self, a: &Arc<Active>) {
+        // In a one-computer test the other copy is what replaces the clipboard.
+        if filesclip::current_mode() != filesclip::Mode::Both || !self.is_current(a) {
+            return;
+        }
+        self.clip_withdraw(a, None).await;
+    }
+
+    /// Drop our announcement (only that number, if given) and take it back
+    /// from the peer with an empty one. A listing still running is given up.
+    async fn clip_withdraw(&self, a: &Arc<Active>, only: Option<u32>) {
+        let msg = {
+            let mut c = a.clip.lock().unwrap();
+            if only.is_some_and(|seq| c.ours.as_ref().map(|o| o.seq) != Some(seq)) {
+                return;
+            }
+            c.last_seq = c.last_seq.wrapping_add(1);
+            let seq = c.last_seq;
+            c.ours.take().map(|_| ControlMessage::ClipboardFiles {
+                seq,
+                cut: false,
+                files: Vec::new(),
+            })
+        };
+        let Some(msg) = msg else { return };
+        if !filesclip::allowed(a.session.granted()) {
+            return;
+        }
+        if let Err(e) = a.session.send(&msg).await {
+            tracing::debug!("taking back the announcement: {e:#}");
+        }
+    }
+}
+
+// ----- shared pictures -----
+
+/// Aborts tasks; the lock they were taken from is released by now.
+fn abort_all(tasks: impl IntoIterator<Item = tauri::async_runtime::JoinHandle<()>>) {
+    for t in tasks {
+        t.abort();
+    }
+}
+
+/// Counts a request being answered; the count goes down when the task ends,
+/// however it ends.
+struct Answering(Arc<Active>);
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        self.0.image.lock().unwrap().answer_done();
+    }
+}
+
+impl Core {
+    /// Pictures may be sent now: the right mode, the current session and the
+    /// permission.
+    fn image_may_send(&self, a: &Arc<Active>) -> bool {
+        filesclip::current_mode() != filesclip::Mode::ReceiveOnly
+            && self.is_current(a)
+            && a.session.granted().clipboard
+    }
+
+    /// Something else was copied here (on the clipboard thread, so nothing
+    /// slow): a picture we announced is gone from the clipboard and one of the
+    /// peer's still coming is older.
+    fn image_local_change(&self, a: &Arc<Active>) {
+        if filesclip::current_mode() != filesclip::Mode::Both || !self.is_current(a) {
+            return;
+        }
+        let old = a.image.lock().unwrap().local_change();
+        abort_all(old);
+    }
+
+    /// Tell the user that the picture copied here is too big to share (once
+    /// per copy).
+    fn image_too_big(&self, a: &Arc<Active>) {
+        if self.image_may_send(a) && a.image.lock().unwrap().tell_too_big(Instant::now()) {
+            self.emit("image-clip-too-big", ());
+        }
+    }
+
+    /// Encode and announce the pictures copied here, one at a time, until
+    /// none waits.
+    async fn image_encode(&self, a: &Arc<Active>) {
+        loop {
+            // A copy made in two steps settles first (see `SETTLE`).
+            tokio::time::sleep(imageclip::SETTLE).await;
+            let next = a.image.lock().unwrap().next_copied();
+            let Some((seq, picture)) = next else { return };
+            self.image_announce(a, seq, picture).await;
+        }
+    }
+
+    /// The user copied a picture here: encode it and tell the peer.
+    async fn image_announce(
+        &self,
+        a: &Arc<Active>,
+        seq: u32,
+        picture: peerdesk_clipboard::Picture,
+    ) {
+        if !self.image_may_send(a) {
+            return;
+        }
+        let encoded = tauri::async_runtime::spawn_blocking(move || {
+            picture.into_png(imageclip::limits()).map(|png| {
+                let print = imageclip::fingerprint(&png.bytes);
+                (png, print)
+            })
+        })
+        .await;
+        let (png, print) = match encoded {
+            Ok(Ok(done)) => done,
+            Ok(Err(peerdesk_clipboard::PictureError::TooBig)) => return self.image_too_big(a),
+            Ok(Err(peerdesk_clipboard::PictureError::Invalid(why))) => {
+                return tracing::debug!("copied picture not shared: {why}");
+            }
+            Err(_) => return,
+        };
+        let Ok(len) = u32::try_from(png.bytes.len()) else {
+            return;
+        };
+        {
+            let mut s = a.image.lock().unwrap();
+            if !s.may_announce(seq, print) || !self.image_may_send(a) {
+                return;
+            }
+            s.last = Some(print);
+            s.outgoing = Some(Outgoing {
+                seq,
+                png: Arc::new(png.bytes),
+            });
+        }
+        tracing::info!(
+            "announced a copied picture (number {seq}, {}x{}, {len} bytes)",
+            png.width,
+            png.height
+        );
+        let msg = ControlMessage::ClipboardImage {
+            seq,
+            width: png.width,
+            height: png.height,
+            len,
+        };
+        if let Err(e) = a.session.send(&msg).await {
+            tracing::debug!("announcing a copied picture: {e:#}");
+        }
+    }
+
+    /// The peer announced a picture (in the session loop: starts the fetch
+    /// and returns).
+    fn image_announced(self: &Arc<Self>, a: &Arc<Active>, seq: u32, w: u32, h: u32, len: u32) {
+        if !a.session.granted().clipboard || filesclip::current_mode() == filesclip::Mode::SendOnly
+        {
+            return;
+        }
+        if let Err(why) = imageclip::check_announcement(w, h, len) {
+            tracing::warn!("ignored the peer's copied picture: {why}");
+            return;
+        }
+        let (n, old) = a.image.lock().unwrap().begin_fetch();
+        abort_all(old);
+        let (me, active) = (self.clone(), a.clone());
+        let task = tauri::async_runtime::spawn(async move {
+            if let Err(e) = me.image_fetch(&active, seq, n, (w, h), len).await {
+                tracing::warn!("the peer's picture was not taken: {e:#}");
+            }
+        });
+        a.image.lock().unwrap().set_fetch(n, task);
+    }
+
+    /// Fetch the announced picture, re-encode it ourselves and queue it for
+    /// the clipboard thread.
+    async fn image_fetch(
+        &self,
+        a: &Arc<Active>,
+        seq: u32,
+        n: u64,
+        size: (u32, u32),
+        len: u32,
+    ) -> Result<()> {
+        let ask = peerdesk_proto::SideRequest::ClipboardImage { seq };
+        let fetched = tokio::time::timeout(
+            imageclip::fetch_timeout(len),
+            a.session.request(&ask, len as usize),
+        )
+        .await;
+        // Not given, or too slow: an everyday thing (the peer copied something
+        // else meanwhile, say), unlike a picture that came and is wrong.
+        let bytes = match fetched {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
+                tracing::info!("the peer's picture did not come: {e:#}");
+                return Ok(());
+            }
+            Err(_) => {
+                tracing::info!("the peer's picture took too long");
+                return Ok(());
+            }
+        };
+        anyhow::ensure!(
+            bytes.len() == len as usize,
+            "the picture is not as long as announced"
+        );
+        // One picture is unpacked at a time. The turn belongs to the work
+        // itself, not to this task (which a newer announcement aborts while
+        // the work goes on): a peer that announces in a flood cannot make us
+        // unpack many at once.
+        let turn = a.image_turn.clone().lock_owned().await;
+        if a.image.lock().unwrap().incoming != n {
+            return Ok(());
+        }
+        // The peer's bytes never reach other programs: only our own encoding
+        // of the pixels does.
+        let (png, pixels, print) = tauri::async_runtime::spawn_blocking(move || {
+            let _turn = turn;
+            let pixels = peerdesk_clipboard::decode_png(&bytes, imageclip::limits())
+                .map_err(|e| anyhow!("the picture cannot be read: {e:?}"))?;
+            anyhow::ensure!(
+                (pixels.width, pixels.height) == size,
+                "the picture is not the size announced"
+            );
+            let png = peerdesk_clipboard::encode_png(&pixels, imageclip::local_limits())
+                .map_err(|e| anyhow!("the picture cannot be encoded: {e:?}"))?;
+            let print = imageclip::fingerprint(&png.bytes);
+            Ok((png.bytes, pixels, print))
+        })
+        .await??;
+        {
+            let mut s = a.image.lock().unwrap();
+            if !s.may_put(n, print) || !self.is_current(a) || !a.session.granted().clipboard {
+                return Ok(());
+            }
+            s.last = Some(print);
+        }
+        // Their picture takes our clipboard: our files are no longer on it
+        // (as when the peer's files arrive).
+        let gone = {
+            let mut c = a.clip.lock().unwrap();
+            c.ours = None;
+            c.last_seq = c.last_seq.wrapping_add(1);
+            c.set_theirs(None)
+        };
+        remove_cache(gone);
+        self.clip_job(
+            a,
+            Job::Picture {
+                number: n,
+                png,
+                pixels,
+            },
+        );
+        Ok(())
+    }
+
+    /// Everything about pictures is over: a permission went away or the
+    /// session ended.
+    fn image_stop(&self, a: &Active) {
+        let tasks = a.image.lock().unwrap().stop();
+        abort_all(tasks);
+    }
+
+    /// Answer the peer's requests for our picture, all session long. Holds
+    /// the session only weakly: it must not keep it alive.
+    fn spawn_image_server(self: &Arc<Self>, a: &Arc<Active>) {
+        let session = a.session.clone();
+        let active = Arc::downgrade(a);
+        tauri::async_runtime::spawn(async move {
+            while let Some(request) = session.accept_request().await {
+                match active.upgrade() {
+                    Some(a) => image_serve(&a, request),
+                    None => request.refuse(),
+                }
+            }
+        });
+    }
+}
+
+/// One request for the bytes of our picture: answered in a task of its own,
+/// or refused.
+fn image_serve(a: &Arc<Active>, request: peerdesk_net::IncomingRequest) {
+    let peerdesk_proto::SideRequest::ClipboardImage { seq } = request.request;
+    let mut s = a.image.lock().unwrap();
+    let png = (a.session.granted().clipboard
+        && filesclip::current_mode() != filesclip::Mode::ReceiveOnly)
+        .then(|| s.may_answer(seq))
+        .flatten();
+    let Some(png) = png else {
+        drop(s);
+        request.refuse();
+        return;
+    };
+    // Counted before the task runs, and spawned under the lock so a stop
+    // cannot slip in between.
+    let guard = Answering(a.clone());
+    let wait = imageclip::fetch_timeout(u32::try_from(png.len()).unwrap_or(u32::MAX));
+    let task = tauri::async_runtime::spawn(async move {
+        let _guard = guard;
+        match tokio::time::timeout(wait, request.answer(&png)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!("answering the request for a picture: {e:#}"),
+            Err(_) => tracing::debug!("the request for a picture took too long"),
+        }
+    });
+    s.answer_started(task);
+}
+
+/// A fresh folder for the files of one paste.
+fn paste_folder(seq: u32) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    paste_dir().join(format!("{seq}-{stamp:x}"))
+}
+
+/// Remove a paste folder in the background (a paste may still be reading
+/// from it: then the next cleanup gets it).
+fn remove_cache(folder: Option<PathBuf>) {
+    if let Some(folder) = folder {
+        tauri::async_runtime::spawn_blocking(move || remove_folder(&folder));
     }
 }
 

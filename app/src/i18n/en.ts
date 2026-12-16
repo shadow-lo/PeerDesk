@@ -214,8 +214,10 @@ export const en = {
   "conn.failed": "Couldn't connect: {e}",
   "conn.declined": "The other side declined the request.",
   "conn.rateLimited": "Too many attempts. Try again a bit later.",
-  "conn.incompatible": 
-    "The other side's PeerDesk version doesn't match. Both of you should update.",
+  "conn.incompatible":
+    "The connection cannot be made because the two versions do not match. Please make sure both sides use the latest version.",
+  "conn.incompatibleIncoming":
+    "A device tried to connect, but the two versions do not match. Please make sure both sides use the latest version.",
   "conn.notAllowed": "The other side only accepts requests from devices it knows.",
 
   // ----- Settings -----
@@ -440,6 +442,10 @@ export const en = {
   "file.historyCleared": "Transfer history cleared.",
   "file.dragHint": "Drag the files you want to send onto the window.",
   "file.sendFailed": "Couldn't send: {e}",
+  "file.clipRecycled": "The files you cut were pasted on the other side. The originals are now in the Recycle Bin.",
+  "file.clipKept": "The files you cut were pasted on the other side, but not all originals could be moved to the Recycle Bin. They are still where they were.",
+  "file.clipTooMany": "Too many files on the clipboard to share. You can still send them by drag and drop.",
+  "file.clipPictureTooBig": "The copied picture is too big to share through the clipboard. You can still send it as a file.",
   "file.waiting": "Waiting for approval",
   "file.sending": "Sending…",
   "file.delivered": "Delivered",

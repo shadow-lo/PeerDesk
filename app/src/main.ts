@@ -118,6 +118,8 @@ interface FileOffer {
   id: number;
   files: { name: string; size: number }[];
   total_bytes: number;
+  /** Taken without a question (an unattended session): shown as accepted. */
+  auto?: boolean;
 }
 
 // ----- helpers -----
@@ -195,6 +197,35 @@ const ERRORS: Record<string, Key> = {
 function errorText(code: string): string | undefined {
   return Object.hasOwn(ERRORS, code) ? t(ERRORS[code]) : undefined;
 }
+
+// ----- version notice -----
+
+/** The text the notice bar shows; null while it is hidden. */
+let noticeKey: Key | null = null;
+
+function renderNotice() {
+  $("#version-notice").hidden = noticeKey === null;
+  if (noticeKey) $("#version-notice-text").textContent = t(noticeKey);
+}
+
+function showNotice(key: Key) {
+  noticeKey = key;
+  renderNotice();
+}
+
+function hideNotice() {
+  noticeKey = null;
+  renderNotice();
+}
+
+$("#version-notice-close").onclick = hideNotice;
+$("#version-notice-update").onclick = () => {
+  hideNotice();
+  openSettings("about");
+  $("#s-check-update").scrollIntoView({ block: "center" });
+  $("#s-check-update").click();
+};
+listen("version-mismatch", () => showNotice("conn.incompatibleIncoming"));
 
 // ----- state -----
 
@@ -656,6 +687,8 @@ async function connect(peer: string) {
     const code = String(e);
     if (code === "cancelled") {
       toast(t("conn.cancelled"));
+    } else if (code === "incompatible") {
+      showNotice("conn.incompatible");
     } else {
       errEl.textContent =
         errorText(code) ??
@@ -762,6 +795,7 @@ function applyLang() {
   setLang(pickLang(settings.language, app.system_lang));
   $("#version").textContent = t("set.version", { v: app.version, p: app.protocol_version });
   renderHome();
+  renderNotice();
   renderNode();
   renderPrivacy();
   renderDevices();
@@ -1148,6 +1182,7 @@ async function showRequest() {
 
 listen<SessionInfo>("session-started", async ({ payload }) => {
   session = payload;
+  hideNotice();
   run = Date.now();
   screen = null;
   stats = null;
@@ -1737,6 +1772,11 @@ getCurrentWebview().onDragDropEvent(async (e) => {
 listen<FileOffer>("file-sending", ({ payload }) => {
   upsert("out", payload.id, { ...offerName(payload), total: payload.total_bytes, note: "file.waiting" });
 });
+listen("file-clip-too-many", () => toast(t("file.clipTooMany")));
+listen("image-clip-too-big", () => toast(t("file.clipPictureTooBig")));
+listen<{ ok: boolean }>("file-clip-recycled", ({ payload }) =>
+  toast(t(payload.ok ? "file.clipRecycled" : "file.clipKept"), 8000),
+);
 listen<number>("file-accepted", ({ payload }) => {
   upsert("out", payload, { state: "active", note: "file.sending" });
 });
@@ -1827,6 +1867,10 @@ function dropAllOffers() {
 }
 
 listen<FileOffer>("file-offer", ({ payload }) => {
+  if (payload.auto) {
+    upsert("in", payload.id, { ...offerName(payload), total: payload.total_bytes, state: "active" });
+    return;
+  }
   offers.push(payload);
   if (offers.length > 1) renderQueued();
   else showOffer();
@@ -1835,9 +1879,10 @@ listen<{ id: number; done: number; total: number }>("file-progress", ({ payload 
   const t = transfers.get(keyOf("in", payload.id));
   if (t && t.state === "active") upsert("in", payload.id, { done: payload.done });
 });
-listen<{ id: number; paths: string[] }>("file-received", ({ payload }) => {
+listen<{ id: number; paths: string[]; paste?: boolean }>("file-received", ({ payload }) => {
   upsert("in", payload.id, { state: "done", note: "file.downloaded" });
-  toast(t("file.saved", { n: payload.paths.length }));
+  // A paste of the shared clipboard is not something to announce.
+  if (!payload.paste) toast(t("file.saved", { n: payload.paths.length }));
 });
 listen<{ id: number; error: string }>("file-failed", ({ payload }) => {
   upsert("in", payload.id, { state: "failed", note: "file.failed" });
