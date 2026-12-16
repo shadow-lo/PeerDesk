@@ -15,8 +15,27 @@ pub const ALPN: &[u8] = b"peerdesk/2";
 /// address is only handed out in [`SessionTicket`] after approval.
 pub const SESSION_ALPN: &[u8] = b"peerdesk-session/2";
 
+/// Most files one clipboard announcement may list.
+pub const MAX_CLIP_FILES: usize = 500;
+
+/// Largest encoded [`ControlMessage::ClipboardFiles`] a side sends (a control
+/// frame holds 64 KiB; this leaves room).
+pub const MAX_CLIP_MESSAGE: usize = 48 * 1024;
+
+/// Largest picture a side sends or takes from the clipboard, as PNG bytes.
+pub const MAX_CLIP_IMAGE: usize = 20 * 1024 * 1024;
+
+/// Most pixels (width times height) a clipboard picture may have.
+pub const MAX_CLIP_IMAGE_PIXELS: u64 = 40_000_000;
+
+/// Longest side, in pixels, of a clipboard picture.
+pub const MAX_CLIP_IMAGE_SIDE: u32 = 16_384;
+
+/// Largest encoded [`SideRequest`] a side accepts.
+pub const MAX_SIDE_REQUEST: usize = 64;
+
 /// Bumped on every incompatible change to [`ControlMessage`].
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 
 /// Reasons in [`ControlMessage::ScreenStopped`]: codes, so the viewer can
 /// show them in its own language. Older hosts send an English sentence,
@@ -65,6 +84,8 @@ pub enum ControlMessage {
     /// First message from the connecting side.
     Hello {
         protocol_version: u16,
+        /// Always empty now, so that neither side learns the other's exact
+        /// version. Versions up to 0.8.1 put theirs here; receivers ignore it.
         app_version: String,
         requested: Permissions,
         /// The requester's device name; `None` when it keeps it hidden.
@@ -154,6 +175,95 @@ pub enum ControlMessage {
     /// Host: the person at the shared computer is using its mouse. Remote
     /// input pauses until the mouse has been still for a moment.
     HostBusy(bool),
+    /// The sender copied or cut files: their names and sizes, numbered by the
+    /// sender (`seq`, only the latest counts). Requires the `clipboard` and
+    /// `file_transfer` permissions. Content only travels once somebody pastes.
+    /// An empty list takes the announcement back. Must fit one control frame:
+    /// at most [`MAX_CLIP_FILES`] files and [`MAX_CLIP_MESSAGE`] encoded bytes.
+    ClipboardFiles {
+        seq: u32,
+        cut: bool,
+        files: Vec<FileEntry>,
+    },
+    /// Somebody pasted the receiver's announcement `seq`: please offer its files.
+    ClipboardFetch {
+        seq: u32,
+    },
+    /// The answer to [`Self::ClipboardFetch`]: the offer for announcement `seq`
+    /// (an ordinary offer, answered with the usual accept, cancel and done
+    /// messages), or `None` when the files cannot be sent (any more).
+    ClipboardOffer {
+        seq: u32,
+        offer: Option<FileOffer>,
+    },
+    /// A cut announcement `seq` was pasted on the other side: the originals
+    /// may go.
+    ClipboardPasted {
+        seq: u32,
+    },
+    /// A picture is on the sender's clipboard: `len` bytes of PNG, `width` x
+    /// `height` pixels. Only the newest `seq` counts. The receiver may ask for
+    /// the bytes with [`SideRequest::ClipboardImage`]. Requires the `clipboard`
+    /// permission.
+    ClipboardImage {
+        seq: u32,
+        width: u32,
+        height: u32,
+        len: u32,
+    },
+    /// Viewer → host: may I record your screen? Nothing is recorded until a yes.
+    RecordingRequest {
+        /// Numbers the viewer's requests, so a late answer is not taken for
+        /// the answer to another one.
+        id: u32,
+    },
+    /// Host → viewer: the answer to a [`Self::RecordingRequest`]. A no after a
+    /// yes takes it back: stop recording.
+    RecordingAnswer {
+        id: u32,
+        allowed: bool,
+    },
+    /// Viewer → host: the recording ended, or the request is taken back.
+    RecordingStopped {
+        id: u32,
+    },
+    /// Viewer → host: may I take a screenshot? None is taken until a yes.
+    /// Its ids are numbered together with the recording requests'.
+    ScreenshotRequest {
+        id: u32,
+    },
+    /// Host → viewer: the answer to a [`Self::ScreenshotRequest`]; a yes is
+    /// good for one picture.
+    ScreenshotAnswer {
+        id: u32,
+        allowed: bool,
+    },
+    /// Viewer → host: the request is taken back.
+    ScreenshotDropped {
+        id: u32,
+    },
+    /// Host → viewer: whether the window showing my screen must stay black in
+    /// other programs' captures. It must until told otherwise.
+    ProtectView(bool),
+}
+
+/// First thing on a side stream (a bidirectional stream opened after the
+/// handshake): what the opener asks for. The answer is the raw bytes, then the
+/// stream ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SideRequest {
+    /// The PNG bytes announced by [`ControlMessage::ClipboardImage`] `seq`.
+    ClipboardImage { seq: u32 },
+}
+
+impl SideRequest {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        Ok(postcard::to_stdvec(self)?)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
 }
 
 /// What the sharing side reports about itself.
@@ -302,12 +412,19 @@ impl ControlMessage {
             | Self::RequestKeyframe
             | Self::FrameAck { .. }
             | Self::Input(_)
-            | Self::ViewerPointer { .. } => SentBy::Viewer,
+            | Self::ViewerPointer { .. }
+            | Self::RecordingRequest { .. }
+            | Self::RecordingStopped { .. }
+            | Self::ScreenshotRequest { .. }
+            | Self::ScreenshotDropped { .. } => SentBy::Viewer,
             Self::ScreenStarted(_)
             | Self::ScreenStopped { .. }
             | Self::HostStats(_)
             | Self::PermissionsChanged(_)
-            | Self::HostBusy(_) => SentBy::Host,
+            | Self::HostBusy(_)
+            | Self::RecordingAnswer { .. }
+            | Self::ScreenshotAnswer { .. }
+            | Self::ProtectView(_) => SentBy::Host,
             Self::Ping { .. }
             | Self::Pong { .. }
             | Self::Text(_)
@@ -315,7 +432,12 @@ impl ControlMessage {
             | Self::FileAccept { .. }
             | Self::FileCancel { .. }
             | Self::FileDone { .. }
-            | Self::Clipboard(_) => SentBy::Either,
+            | Self::Clipboard(_)
+            | Self::ClipboardFiles { .. }
+            | Self::ClipboardFetch { .. }
+            | Self::ClipboardOffer { .. }
+            | Self::ClipboardPasted { .. }
+            | Self::ClipboardImage { .. } => SentBy::Either,
         }
     }
 }
@@ -419,6 +541,43 @@ mod tests {
                 total_bytes: 10_000_000_000,
             }),
             ControlMessage::FileAccept { id: 7 },
+            ControlMessage::ClipboardFiles {
+                seq: 3,
+                cut: true,
+                files: vec![FileEntry {
+                    name: "klasör/a.bin".into(),
+                    size: 5,
+                }],
+            },
+            ControlMessage::ClipboardFiles {
+                seq: 4,
+                cut: false,
+                files: Vec::new(),
+            },
+            ControlMessage::ClipboardFetch { seq: 3 },
+            ControlMessage::ClipboardOffer {
+                seq: 3,
+                offer: Some(FileOffer {
+                    id: 8,
+                    root: [1; 32],
+                    files: vec![FileEntry {
+                        name: "a.bin".into(),
+                        size: 5,
+                    }],
+                    total_bytes: 5,
+                }),
+            },
+            ControlMessage::ClipboardOffer {
+                seq: 3,
+                offer: None,
+            },
+            ControlMessage::ClipboardPasted { seq: 3 },
+            ControlMessage::ClipboardImage {
+                seq: 5,
+                width: 1920,
+                height: 1080,
+                len: 123_456,
+            },
             ControlMessage::Input(InputEvent::Key {
                 scancode: 0x38,
                 extended: true,
@@ -489,6 +648,61 @@ mod tests {
         }
     }
 
+    /// Messages are numbered by their place in the enum: the new ones go at
+    /// the end, so that older peers read every old message as before.
+    #[test]
+    fn clipboard_messages_come_last() {
+        let last_old = ControlMessage::HostBusy(true).encode().unwrap()[0];
+        let first_new = ControlMessage::ClipboardFiles {
+            seq: 0,
+            cut: false,
+            files: Vec::new(),
+        }
+        .encode()
+        .unwrap()[0];
+        assert_eq!(first_new, last_old + 1);
+        assert_eq!(
+            ControlMessage::ClipboardPasted { seq: 0 }.encode().unwrap()[0],
+            last_old + 4
+        );
+        let image = ControlMessage::ClipboardImage {
+            seq: 0,
+            width: 0,
+            height: 0,
+            len: 0,
+        };
+        assert_eq!(image.encode().unwrap()[0], last_old + 5);
+        let ask = ControlMessage::RecordingRequest { id: 0 };
+        assert_eq!(ask.encode().unwrap()[0], last_old + 6);
+    }
+
+    #[test]
+    fn side_requests_roundtrip() {
+        let request = SideRequest::ClipboardImage { seq: u32::MAX };
+        let bytes = request.encode().unwrap();
+        assert!(bytes.len() <= MAX_SIDE_REQUEST);
+        assert_eq!(SideRequest::decode(&bytes).unwrap(), request);
+        assert!(SideRequest::decode(&[0x7f]).is_err());
+        assert!(SideRequest::decode(&[]).is_err());
+    }
+
+    /// The most files one announcement may hold fit a control frame (64 KiB
+    /// in peerdesk-net) with a long name each.
+    #[test]
+    fn a_full_announcement_is_small_enough_for_short_names() {
+        let msg = ControlMessage::ClipboardFiles {
+            seq: u32::MAX,
+            cut: true,
+            files: (0..MAX_CLIP_FILES)
+                .map(|i| FileEntry {
+                    name: format!("folder/file number {i}.txt"),
+                    size: u64::MAX,
+                })
+                .collect(),
+        };
+        assert!(msg.encode().unwrap().len() <= MAX_CLIP_MESSAGE);
+    }
+
     #[test]
     fn shared_features_work_both_ways() {
         for msg in [
@@ -496,6 +710,23 @@ mod tests {
             ControlMessage::FileCancel { id: 1 },
             ControlMessage::Ping { nonce: 1 },
             ControlMessage::Text("merhaba".into()),
+            ControlMessage::ClipboardFetch { seq: 1 },
+            ControlMessage::ClipboardPasted { seq: 1 },
+            ControlMessage::ClipboardOffer {
+                seq: 1,
+                offer: None,
+            },
+            ControlMessage::ClipboardFiles {
+                seq: 1,
+                cut: false,
+                files: Vec::new(),
+            },
+            ControlMessage::ClipboardImage {
+                seq: 1,
+                width: 1,
+                height: 1,
+                len: 1,
+            },
         ] {
             assert!(msg.sent_by().host_may_send(), "{msg:?}");
             assert!(msg.sent_by().viewer_may_send(), "{msg:?}");

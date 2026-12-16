@@ -1,11 +1,15 @@
 mod autostart;
 mod autoupdate;
 mod core;
+mod filesclip;
 mod history;
 mod i18n;
+mod imageclip;
 mod keygrab;
 mod logfile;
+mod recorder;
 mod settings;
+mod textclip;
 mod tray;
 mod wallpaper;
 
@@ -18,7 +22,7 @@ use tauri::{AppHandle, Emitter, Manager, State, ipc::Channel, ipc::InvokeRespons
 
 use crate::{
     autoupdate::{AutoUpdate, WindowState},
-    core::{ChatMessage, Core, NetError, NodeInfo, SessionInfo},
+    core::{ChatMessage, Core, LanInfo, NetError, NodeInfo, SessionInfo},
     settings::{Device, Settings},
 };
 
@@ -125,7 +129,7 @@ fn get_settings(core: State<'_, Arc<Core>>) -> Settings {
 async fn save_settings(app: AppHandle, core: State<'_, Arc<Core>>, settings: Settings) -> R<bool> {
     settings.validate().map_err(err)?;
     logfile::enable(settings.log_to_file);
-    let (restart, language, auto_update, wallpaper) = {
+    let (restart, language, auto_update, wallpaper, protect) = {
         let mut cur = core.settings.lock().unwrap();
         let restart = cur.relay_url != settings.relay_url
             || cur.private_mode != settings.private_mode
@@ -135,6 +139,7 @@ async fn save_settings(app: AppHandle, core: State<'_, Arc<Core>>, settings: Set
         let auto_update = cur.auto_update != settings.auto_update;
         let wallpaper =
             (cur.hide_wallpaper != settings.hide_wallpaper).then_some(settings.hide_wallpaper);
+        let protect = cur.protect_view != settings.protect_view;
         let devices = std::mem::take(&mut cur.devices);
         let defaults_rev = cur.defaults_rev;
         *cur = settings;
@@ -142,7 +147,7 @@ async fn save_settings(app: AppHandle, core: State<'_, Arc<Core>>, settings: Set
         cur.devices = devices;
         cur.defaults_rev = defaults_rev;
         cur.save().map_err(err)?;
-        (restart, language, auto_update, wallpaper)
+        (restart, language, auto_update, wallpaper, protect)
     };
     if auto_update {
         app.state::<Arc<AutoUpdate>>().wake();
@@ -151,6 +156,11 @@ async fn save_settings(app: AppHandle, core: State<'_, Arc<Core>>, settings: Set
     if let Some(on) = wallpaper {
         core.set_hide_wallpaper(on);
     }
+    if protect && let Ok(a) = core.active() {
+        core.send_protection(&a).await;
+    }
+    // Visibility or the name may have changed; also while connected.
+    core.sync_lan().await;
     // Outside the settings lock: the tray and windows work on the main thread.
     if let Some(l) = language {
         i18n::set(&l);
@@ -242,6 +252,12 @@ async fn node_info(core: State<'_, Arc<Core>>) -> R<Option<NodeInfo>> {
 #[tauri::command]
 fn node_error(core: State<'_, Arc<Core>>) -> Option<NetError> {
     core.net_error()
+}
+
+/// Devices on the local network (later changes come as `lan` events).
+#[tauri::command]
+fn lan_info(core: State<'_, Arc<Core>>) -> LanInfo {
+    core.lan_info()
 }
 
 /// Incognito on (a new throwaway ID and name) or off (the usual ones back).
@@ -428,13 +444,85 @@ async fn cancel_file(core: State<'_, Arc<Core>>, id: u64, dir: String) -> R<()> 
 #[tauri::command]
 fn open_downloads(core: State<'_, Arc<Core>>) -> R<()> {
     let dir = core.settings.lock().unwrap().downloads();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    open_folder(&dir)
+}
+
+/// Show the folder with screenshots and recordings in Explorer.
+#[tauri::command]
+fn open_recordings(core: State<'_, Arc<Core>>) -> R<()> {
+    let dir = core.settings.lock().unwrap().recordings();
+    open_folder(&dir)
+}
+
+fn open_folder(dir: &std::path::Path) -> R<()> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     std::process::Command::new("explorer")
-        .arg(&dir)
+        .arg(dir)
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Viewer: ask the other side for one screenshot (`screenshot` tells the answer).
+#[tauri::command]
+async fn ask_screenshot(core: State<'_, Arc<Core>>) -> R<()> {
+    core.ask_screenshot().await.map_err(err)
+}
+
+/// Viewer: take that request back.
+#[tauri::command]
+async fn drop_screenshot(core: State<'_, Arc<Core>>) -> R<()> {
+    core.drop_screenshot().await.map_err(err)
+}
+
+/// Host: the answer to the viewer's request `id` for a screenshot.
+#[tauri::command]
+async fn answer_screenshot(core: State<'_, Arc<Core>>, id: u32, allow: bool) -> R<()> {
+    core.answer_screenshot(id, allow).await.map_err(err)
+}
+
+/// Viewer: keep a picture of the remote screen (the PNG is the request's
+/// body), once the other side said yes.
+#[tauri::command]
+async fn save_screenshot(core: State<'_, Arc<Core>>, request: tauri::ipc::Request<'_>) -> R<()> {
+    let tauri::ipc::InvokeBody::Raw(png) = request.body() else {
+        return Err("no picture".into());
+    };
+    core.use_screenshot().map_err(err)?;
+    let dir = core.settings.lock().unwrap().recordings();
+    recorder::save_screenshot(&dir, png).map_err(err)?;
+    Ok(())
+}
+
+/// Viewer: ask the other side whether we may record, and start on its yes.
+#[tauri::command]
+async fn start_recording(core: State<'_, Arc<Core>>) -> R<()> {
+    core.start_recording().await.map_err(err)
+}
+
+/// Viewer: end the recording, or take the request back.
+#[tauri::command]
+async fn stop_recording(core: State<'_, Arc<Core>>) -> R<()> {
+    core.stop_recording().await.map_err(err)
+}
+
+/// Host: the answer to the viewer's request `id` to record.
+#[tauri::command]
+async fn answer_recording(core: State<'_, Arc<Core>>, id: u32, allow: bool) -> R<()> {
+    core.answer_recording(id, allow).await.map_err(err)
+}
+
+/// Host: the viewer may not record any longer.
+#[tauri::command]
+async fn stop_peer_recording(core: State<'_, Arc<Core>>) -> R<()> {
+    core.stop_peer_recording().await.map_err(err)
+}
+
+/// Host: is the viewer recording?
+#[tauri::command]
+fn peer_recording(core: State<'_, Arc<Core>>) -> bool {
+    core.peer_recording()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -556,6 +644,7 @@ pub fn run() {
             set_unattended,
             node_info,
             node_error,
+            lan_info,
             start_node,
             regenerate_id,
             set_incognito,
@@ -582,6 +671,16 @@ pub fn run() {
             answer_files,
             cancel_file,
             open_downloads,
+            open_recordings,
+            ask_screenshot,
+            drop_screenshot,
+            answer_screenshot,
+            save_screenshot,
+            start_recording,
+            stop_recording,
+            answer_recording,
+            stop_peer_recording,
+            peer_recording,
             get_autostart,
             set_autostart,
             update_ready,

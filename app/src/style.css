@@ -192,6 +192,12 @@ button.small { padding: 6px 11px; font-size: 12.5px; border-radius: 8px; }
 .win-btn.wc-close:hover { background: #c42b1c; color: #fff; }
 .side-toggle { display: none; width: 36px; border-radius: 8px; height: 32px; }
 .pages { flex: 1; overflow: auto; }
+.notice { display: flex; align-items: center; gap: 10px; flex: none; margin: 0 32px 8px; padding: 10px 12px 10px 14px; border-radius: 12px; border: 1px solid rgb(251 191 36 / .3); background: rgb(251 191 36 / .08); color: var(--text); font-size: 13px; line-height: 1.45; }
+.notice > .ic { flex: none; color: var(--amber); }
+.notice-text { flex: 1; min-width: 0; }
+.notice .ghost { flex: none; }
+.notice-close { width: 28px; height: 28px; min-height: 0; flex: none; border-radius: 8px; }
+.notice[hidden] { display: none; }
 .page { padding: 8px 32px 36px; max-width: 1080px; margin: 0 auto; display: grid; gap: 26px; align-content: start; }
 .scrim { display: none; }
 
@@ -355,6 +361,19 @@ body.bar-window { background: transparent; display: flex; flex-direction: column
 .hb-peer { display: flex; align-items: center; gap: 9px; flex: 1; min-width: 0; height: 100%; padding-left: 6px; cursor: grab; }
 .hb-peer * { pointer-events: none; }
 .hb-name { font-size: 13px; font-weight: 600; white-space: nowrap; margin-top: 2px; }
+/* The viewer records this screen. */
+.rec-dot { width: 9px; height: 9px; border-radius: 50%; flex: none; background: var(--red); animation: rec 1.6s infinite; }
+@keyframes rec { 50% { opacity: .35; } }
+.hb-rec {
+  flex: none; display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px; margin-right: 2px;
+  border: 0; border-radius: 8px; font-size: 11px; font-weight: 600; white-space: nowrap;
+  background: color-mix(in srgb, var(--red) 18%, transparent); color: var(--red-ink);
+}
+.hb-rec[hidden] { display: none; }
+#v-shot.asking .ic, #v-record.asking .ic { animation: rec 1.2s infinite; }
+#v-record.on { width: auto; padding: 0 8px; display: inline-flex; align-items: center; gap: 6px; color: var(--red-ink); }
+#v-record.on .ic { color: var(--red); }
+#v-record-time { font-size: 12px; font-variant-numeric: tabular-nums; }
 /* The bar tucked away: a small tab at the bottom edge that opens it again. */
 .bar-tab {
   position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; gap: 7px; padding: 0;

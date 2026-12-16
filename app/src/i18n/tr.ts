@@ -100,6 +100,8 @@ export const tr = {
   "hist.view": "Ekranı görme",
   "hist.nothing": "yok",
   "hist.unattended": "Onay sorulmadan bağlandı (gözetimsiz erişim).",
+  "hist.screenshot": "Ekran görüntüsü alındı",
+  "hist.recording": "Ekran kaydı başladı",
   "hist.permsChanged": "İzinler değişti: {list}",
   "hist.sent": "Gönderildi",
   "hist.received": "Alındı",
@@ -151,6 +153,7 @@ export const tr = {
   "home.routeHint": "Bağlantı yolunu ayarla",
   "home.routeDirect": "Doğrudan P2P",
   "home.routeHidden": "IP adresi hep gizli",
+  "home.nearby": "Yerel ağdaki cihazlar",
   "home.recent": "Son bağlantılar",
   "home.recentEmpty": "Henüz bağlantı yok. Bağlandığın ya da sana bağlanan cihazlar burada görünür.",
 
@@ -200,7 +203,10 @@ export const tr = {
   "conn.failed": "Bağlanılamadı: {e}",
   "conn.declined": "Karşı taraf isteği reddetti.",
   "conn.rateLimited": "Çok fazla deneme. Biraz sonra tekrar dene.",
-  "conn.incompatible": "Karşı tarafın PeerDesk sürümü uyumsuz. İkiniz de güncelleyin.",
+  "conn.incompatible":
+    "Sürüm uyuşmazlığı nedeniyle bağlantı kurulamıyor. Lütfen iki tarafta da en son sürümün kullanıldığından emin olun.",
+  "conn.incompatibleIncoming":
+    "Bir cihaz bağlanmak istedi, ancak sürüm uyuşmazlığı nedeniyle bağlantı kurulamadı. Lütfen iki tarafta da en son sürümün kullanıldığından emin olun.",
   "conn.notAllowed": "Karşı taraf sadece tanıdığı cihazlardan istek kabul ediyor.",
 
   // ----- Settings -----
@@ -267,6 +273,14 @@ export const tr = {
   "set.private": "IP adresimi hiç gösterme",
   "set.privateHint":
     "Kabul ettiğin kişi bile IP adresini göremez; bağlantı hep sunucu üzerinden geçer. Görüntü biraz daha yavaş olabilir. Kapalıyken de IP adresin sen kabul etmeden kimseye gitmez.",
+  "set.lanVisible": "Yerel ağda görünür ol",
+  "set.lanVisibleHint":
+    "Aynı ağdaki PeerDesk'ler bu bilgisayarı adı ve ID'siyle ana sayfalarında görür. Yalnızca Windows'ta \"Özel ağ\" olarak işaretli ağlarda geçerlidir. Bağlanmak için yine senin onayın gerekir. Açıkken bu ağdakiler yerel IP adresini de öğrenebilir. Kapalıyken görünmezsin ama görünür olan cihazları sen yine görürsün.",
+  "set.lanOn": "Şu an bu ağda görünüyorsun.",
+  "set.lanOffPrivate": "\"IP adresimi hiç gösterme\" açık olduğu için görünmüyorsun.",
+  "set.lanOffIncognito": "Gizli mod açık olduğu için görünmüyorsun.",
+  "set.lanOffNetwork": "Özel bir ağa bağlı olmadığın için görünmüyorsun. Windows Ayarları > Ağ ve İnternet bölümünde ağ profilini \"Özel ağ\" yapabilirsin.",
+  "set.lanStarting": "Birazdan görünür olacaksın.",
   "set.relay": "Kendi sunucun",
   "set.relayHint": "Boş bırakılırsa ücretsiz genel sunucular kullanılır.",
   "set.relayPlaceholder": "https://relay.ornek.com",
@@ -282,6 +296,9 @@ export const tr = {
   "set.mediaSub": "Bağlantı sırasında görüntü, ses ve klavye.",
   "set.whileViewing": "Başka bir cihazı izlerken",
   "set.whileShared": "Biri bu cihaza bağlıyken",
+  "set.protectView": "Ekranımı başka programlardan koru",
+  "set.protectViewHint":
+    "İzleyen kişi başka bir programla ekran görüntüsü ya da kayıt alırsa veya Discord, Zoom gibi bir programda ekranını paylaşırsa senin ekranın siyah görünür. Kapatırsan görünür.",
   "set.hideWallpaper": "Duvar kağıdını gizle",
   "set.hideWallpaperHint":
     "Bağlantı boyunca masaüstün düz renk görünür, bağlantı bitince duvar kağıdın geri gelir. Karşı taraf daha net görür, daha az veri gider. Slayt gösterisi durur ve olduğu gibi geri gelir; Windows Spotlight'a ve ekran başına ayrı duvar kağıdına dokunulmaz.",
@@ -298,6 +315,8 @@ export const tr = {
   "set.filesSub": "Gelen ve giden dosya aktarımları.",
   "set.downloads": "İndirme klasörü",
   "set.downloadsHint": "Boş bırakılırsa İndirilenler\\PeerDesk.",
+  "set.recordings": "Kayıt klasörü",
+  "set.recordingsHint": "Ekran görüntüleri ve kayıtlar. Boş bırakılırsa Videolar\\PeerDesk.",
   "set.uploadLimit": "Yükleme sınırı",
   "set.uploadLimitHint": "Mbit/s. 0 = sınırsız.",
   "set.version": "Sürüm {v} · protokol v{p}",
@@ -417,6 +436,10 @@ export const tr = {
   "file.historyCleared": "Aktarım geçmişi temizlendi.",
   "file.dragHint": "Göndermek istediğin dosyaları pencereye sürükle.",
   "file.sendFailed": "Gönderilemedi: {e}",
+  "file.clipRecycled": "Kestiğin dosyalar karşı tarafa yapıştırıldı. Asılları Geri Dönüşüm Kutusu'na taşındı.",
+  "file.clipKept": "Kestiğin dosyalar karşı tarafa yapıştırıldı, ama asıllarının hepsi Geri Dönüşüm Kutusu'na taşınamadı. Taşınamayanlar yerinde duruyor.",
+  "file.clipTooMany": "Panodaki dosyalar ortak pano için çok fazla. Sürükleyip bırakarak gönderebilirsin.",
+  "file.clipPictureTooBig": "Kopyalanan resim ortak pano için çok büyük. Dosya olarak gönderebilirsin.",
   "file.waiting": "Onay bekleniyor",
   "file.sending": "Gönderiliyor…",
   "file.delivered": "Teslim edildi",
@@ -460,6 +483,31 @@ export const tr = {
   "bar.connected": "bağlı",
   "bar.seesAndControls": "ekranını görüyor, kontrol edebilir",
   "bar.sees": "ekranını görüyor",
+
+  // ----- Screenshot and recording -----
+  "rec.shot": "Ekran görüntüsü al",
+  "rec.shotSaved": "Ekran görüntüsü kayıt klasörüne kaydedildi.",
+  "rec.shotFailed": "Ekran görüntüsü kaydedilemedi: {e}",
+  "rec.shotRefused": "Karşı taraf ekran görüntüsüne izin vermedi.",
+  "rec.shotNoAnswer": "Ekran görüntüsü isteğine cevap gelmedi. Karşı tarafın sürümü eski olabilir.",
+  "rec.askShotTitle": "Ekran görüntüsü alınsın mı?",
+  "rec.askShotText": "{name} ekranının görüntüsünü almak istiyor. İzin verirsen o an ekranında ne varsa tek bir resim olarak kaydedilir.",
+  "rec.peerShot": "Ekran görüntüsü alındı",
+  "rec.noPicture": "Henüz görüntü gelmedi.",
+  "rec.start": "Ekranı kaydet",
+  "rec.asking": "Karşı tarafın izni bekleniyor. Vazgeçmek için tıkla.",
+  "rec.stop": "Kaydı durdur",
+  "rec.refused": "Karşı taraf kayda izin vermedi.",
+  "rec.noAnswer": "Kayıt isteğine cevap gelmedi. Karşı tarafın sürümü eski olabilir.",
+  "rec.withdrawn": "Karşı taraf kaydı durdurdu.",
+  "rec.saved": "Kayıt, kayıt klasörüne kaydedildi.",
+  "rec.empty": "Görüntü gelmeden durduruldu, kayıt oluşmadı.",
+  "rec.failed": "Kayıtta hata oldu: {e}",
+  "rec.askTitle": "Ekranın kaydedilsin mi?",
+  "rec.askText": "{name} ekranını kaydetmek istiyor. Ses paylaşımı açıksa ses de kaydedilir. İzin vermezsen kayıt başlamaz.",
+  "rec.allow": "İzin ver",
+  "rec.sign": "Kayıt alınıyor",
+  "rec.peerStop": "Karşı taraf ekranını kaydediyor. Durdurmak için tıkla.",
 
   // ----- Chat (both sides; kept only while connected) -----
   "chat.title": "Sohbet",

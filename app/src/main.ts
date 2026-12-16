@@ -53,8 +53,12 @@ interface Settings {
   system_keys: string;
   /** While this screen is shared: no desktop picture. */
   hide_wallpaper: boolean;
+  protect_view: boolean;
+  /** Other PeerDesks on a private network see this device. */
+  lan_visible: boolean;
   upload_limit_mbps: number;
   downloads_dir: string;
+  recordings_dir: string;
   log_to_file: boolean;
   /** "auto" (the system's language), "tr" or "en". */
   language: string;
@@ -118,6 +122,8 @@ interface FileOffer {
   id: number;
   files: { name: string; size: number }[];
   total_bytes: number;
+  /** Taken without a question (an unattended session): shown as accepted. */
+  auto?: boolean;
 }
 
 // ----- helpers -----
@@ -195,6 +201,35 @@ const ERRORS: Record<string, Key> = {
 function errorText(code: string): string | undefined {
   return Object.hasOwn(ERRORS, code) ? t(ERRORS[code]) : undefined;
 }
+
+// ----- version notice -----
+
+/** The text the notice bar shows; null while it is hidden. */
+let noticeKey: Key | null = null;
+
+function renderNotice() {
+  $("#version-notice").hidden = noticeKey === null;
+  if (noticeKey) $("#version-notice-text").textContent = t(noticeKey);
+}
+
+function showNotice(key: Key) {
+  noticeKey = key;
+  renderNotice();
+}
+
+function hideNotice() {
+  noticeKey = null;
+  renderNotice();
+}
+
+$("#version-notice-close").onclick = hideNotice;
+$("#version-notice-update").onclick = () => {
+  hideNotice();
+  openSettings("about");
+  $("#s-check-update").scrollIntoView({ block: "center" });
+  $("#s-check-update").click();
+};
+listen("version-mismatch", () => showNotice("conn.incompatibleIncoming"));
 
 // ----- state -----
 
@@ -305,6 +340,7 @@ function renderPort() {
 
 /** Sidebar and home chips: incognito, name, IP hiding. */
 function renderPrivacy() {
+  renderLan();
   const name = myName();
   const on = incognito !== null;
   input("#q-incognito").checked = on;
@@ -434,6 +470,8 @@ function sortedDevices() {
 }
 
 function renderDevices() {
+  // Known devices go by our name for them there too.
+  renderLan();
   const all = sortedDevices();
   const pinned = all.filter((d) => d.pinned);
   const shown = [...pinned, ...all.filter((d) => !d.pinned).slice(0, RECENT)];
@@ -484,6 +522,55 @@ function renderDevices() {
     side.append(li);
   }
 }
+
+// ----- local network -----
+
+interface LanInfo {
+  devices: { id: string; name: string | null }[];
+  private_network: boolean;
+  visible: boolean;
+}
+let lan: LanInfo = { devices: [], private_network: false, visible: false };
+
+/** Devices that show themselves on this network, and whether we do. */
+function renderLan() {
+  $("#nearby").hidden = lan.devices.length === 0;
+  const grid = $("#nearby-list");
+  grid.replaceChildren();
+  for (const d of lan.devices) {
+    const el = document.createElement("div");
+    el.className = "device";
+    el.innerHTML = `
+      <div class="dev-icon">${icon("monitor", 18)}</div>
+      <div class="dev-text"><strong></strong><small></small></div>`;
+    // Our own name for it wins, but not while incognito: that list is hidden.
+    const name = incognito ? d.name || shortId(d.id) : nameOf(d.id, d.name);
+    el.querySelector("strong")!.textContent = name;
+    el.querySelector("small")!.textContent = shortId(d.id);
+    el.title = `${d.id}\n${t("dev.clickToConnect")}`;
+    el.onclick = () => connectTo(d.id);
+    grid.append(el);
+  }
+
+  const status = $("#s-lan-status");
+  status.hidden = !settings.lan_visible;
+  const why = incognito
+    ? "set.lanOffIncognito"
+    : settings.private_mode || (settingsDlg.open && input("#s-private").checked)
+      ? "set.lanOffPrivate"
+      : lan.visible
+        ? "set.lanOn"
+        : lan.private_network
+          ? "set.lanStarting"
+          : "set.lanOffNetwork";
+  status.textContent = t(why);
+  status.classList.toggle("warn", why !== "set.lanOn" && why !== "set.lanStarting");
+}
+
+listen<LanInfo>("lan", ({ payload }) => {
+  lan = payload;
+  renderLan();
+});
 
 async function setDevice(id: string, change: { name?: string; pinned?: boolean }) {
   try {
@@ -656,6 +743,8 @@ async function connect(peer: string) {
     const code = String(e);
     if (code === "cancelled") {
       toast(t("conn.cancelled"));
+    } else if (code === "incompatible") {
+      showNotice("conn.incompatible");
     } else {
       errEl.textContent =
         errorText(code) ??
@@ -726,6 +815,7 @@ settingsDlg.addEventListener("click", (e) => {
   if (e.target === settingsDlg) settingsDlg.close();
 });
 $("#s-open-downloads").onclick = () => invoke("open_downloads").catch((e) => toast(String(e)));
+$("#s-open-recordings").onclick = () => invoke("open_recordings").catch((e) => toast(String(e)));
 
 function fillSettings() {
   input("#s-use-system").checked = settings.use_system_name;
@@ -743,6 +833,7 @@ function fillSettings() {
   input("#s-auto-update").checked = settings.auto_update;
   renderUnattendedList();
   input("#s-private").checked = settings.private_mode;
+  input("#s-lan").checked = settings.lan_visible;
   input("#s-relay").value = settings.relay_url;
   input("#s-port").value = settings.port ? String(settings.port) : "";
   renderPort();
@@ -750,7 +841,9 @@ function fillSettings() {
   input("#s-audio").checked = settings.audio;
   $<HTMLSelectElement>("#s-keys").value = systemKeysMode();
   input("#s-wallpaper").checked = settings.hide_wallpaper;
+  input("#s-protect").checked = settings.protect_view;
   input("#s-downloads").value = settings.downloads_dir;
+  input("#s-recordings").value = settings.recordings_dir;
   input("#s-upload").value = String(settings.upload_limit_mbps);
   $<HTMLButtonElement>("#s-regen").disabled = !!session;
   $("#s-regen").title = session ? t("set.closeConnectionFirst") : "";
@@ -762,6 +855,7 @@ function applyLang() {
   setLang(pickLang(settings.language, app.system_lang));
   $("#version").textContent = t("set.version", { v: app.version, p: app.protocol_version });
   renderHome();
+  renderNotice();
   renderNode();
   renderPrivacy();
   renderDevices();
@@ -804,7 +898,7 @@ input("#s-unattended").onchange = async () => {
 
 const bindSwitch = (
   sel: string,
-  key: "restricted" | "private_mode" | "prefer_gpu" | "audio" | "close_to_tray" | "auto_update" | "log_to_file",
+  key: "restricted" | "private_mode" | "prefer_gpu" | "audio" | "close_to_tray" | "auto_update" | "log_to_file" | "lan_visible",
 ) => {
   input(sel).onchange = () => saveSettings({ [key]: input(sel).checked });
 };
@@ -812,6 +906,7 @@ bindSwitch("#s-restricted", "restricted");
 bindSwitch("#s-tray", "close_to_tray");
 bindSwitch("#s-auto-update", "auto_update");
 bindSwitch("#s-private", "private_mode");
+bindSwitch("#s-lan", "lan_visible");
 bindSwitch("#s-gpu", "prefer_gpu");
 bindSwitch("#s-audio", "audio");
 bindSwitch("#s-log", "log_to_file");
@@ -820,6 +915,7 @@ $<HTMLSelectElement>("#s-keys").onchange = async () => {
   await saveSettings({ system_keys: $<HTMLSelectElement>("#s-keys").value });
   syncSystemKeys();
 };
+input("#s-protect").onchange = () => saveSettings({ protect_view: input("#s-protect").checked });
 input("#s-wallpaper").onchange = () => saveSettings({ hide_wallpaper: input("#s-wallpaper").checked });
 input("#s-use-system").onchange = async () => {
   const on = input("#s-use-system").checked;
@@ -857,6 +953,7 @@ input("#s-port").onchange = async () => {
   renderNode();
 };
 input("#s-downloads").onchange = () => saveSettings({ downloads_dir: input("#s-downloads").value.trim() });
+input("#s-recordings").onchange = () => saveSettings({ recordings_dir: input("#s-recordings").value.trim() });
 input("#s-upload").onchange = () =>
   saveSettings({ upload_limit_mbps: Math.max(0, Math.floor(Number(input("#s-upload").value) || 0)) });
 $("#s-copy-id").onclick = () => copyId();
@@ -1148,6 +1245,7 @@ async function showRequest() {
 
 listen<SessionInfo>("session-started", async ({ payload }) => {
   session = payload;
+  hideNotice();
   run = Date.now();
   screen = null;
   stats = null;
@@ -1160,6 +1258,8 @@ listen<SessionInfo>("session-started", async ({ payload }) => {
     $("#stage-msg").hidden = false;
     resetChat();
     void chat.load();
+    setRecording("off");
+    setShotAsking(false);
     $("#viewer").hidden = false;
     renderSwitches();
     viewer.attachInput();
@@ -1184,6 +1284,9 @@ listen<SessionInfo>("session-started", async ({ payload }) => {
 listen<string>("session-ended", async ({ payload }) => {
   session = null;
   dropAllOffers();
+  setRecording("off");
+  setShotAsking(false);
+  $<HTMLDialogElement>("#record-dlg").close();
   viewer.stop();
   setFullscreen(false);
   $("#viewer").hidden = true;
@@ -1378,6 +1481,121 @@ $<HTMLSelectElement>("#v-monitor").onchange = async (e) => {
   }
   $<HTMLCanvasElement>("#screen").focus();
 };
+
+// ----- screenshot and recording -----
+
+/** When we asked for the screenshot still waiting for an answer; 0 = none. */
+let shotAsked = 0;
+
+function setShotAsking(on: boolean) {
+  shotAsked = on ? Date.now() : 0;
+  $("#v-shot").classList.toggle("asking", on);
+  $("#v-shot").title = t(on ? "rec.asking" : "rec.shot");
+}
+setShotAsking(false);
+
+$("#v-shot").onclick = async () => {
+  try {
+    // A double click must not take back what it asked for.
+    if (!shotAsked) await invoke("ask_screenshot");
+    else if (Date.now() - shotAsked > 800) await invoke("drop_screenshot");
+  } catch (e) {
+    toast(t("rec.shotFailed", { e: String(e) }));
+  }
+  $<HTMLCanvasElement>("#screen").focus();
+};
+
+// The picture is taken on the yes, never before.
+listen<{ state: "asking" | "allowed" | "off"; reason?: string | null }>("screenshot", async ({ payload }) => {
+  setShotAsking(payload.state === "asking");
+  if (payload.state === "off") {
+    if (payload.reason === "refused") toast(t("rec.shotRefused"), 5000);
+    if (payload.reason === "no_answer") toast(t("rec.shotNoAnswer"), 5000);
+  }
+  if (payload.state !== "allowed") return;
+  try {
+    const png = await viewer.screenshot();
+    if (!png) return toast(t("rec.noPicture"));
+    await invoke("save_screenshot", png);
+    toast(t("rec.shotSaved"));
+  } catch (e) {
+    toast(t("rec.shotFailed", { e: String(e) }));
+  }
+});
+
+/** "asking": waiting for the other side's permission; nothing is recorded yet. */
+type RecState = "off" | "asking" | "on";
+let recording: RecState = "off";
+let recordTimer = 0;
+
+function setRecording(state: RecState) {
+  recording = state;
+  const b = $("#v-record");
+  b.classList.toggle("asking", state === "asking");
+  b.classList.toggle("on", state === "on");
+  b.title = t(state === "on" ? "rec.stop" : state === "asking" ? "rec.asking" : "rec.start");
+  const time = $("#v-record-time");
+  time.hidden = state !== "on";
+  clearInterval(recordTimer);
+  if (state !== "on") return;
+  const began = Date.now();
+  const tick = () => {
+    const s = Math.floor((Date.now() - began) / 1000);
+    const two = (n: number) => String(n).padStart(2, "0");
+    const h = Math.floor(s / 3600);
+    time.textContent = (h ? `${h}:` : "") + `${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`;
+  };
+  tick();
+  recordTimer = window.setInterval(tick, 500);
+}
+setRecording("off");
+
+$("#v-record").onclick = async () => {
+  try {
+    await invoke(recording === "off" ? "start_recording" : "stop_recording");
+  } catch (e) {
+    toast(String(e));
+  }
+  $<HTMLCanvasElement>("#screen").focus();
+};
+
+const REC_OFF: Record<string, Key> = {
+  refused: "rec.refused",
+  no_answer: "rec.noAnswer",
+  withdrawn: "rec.withdrawn",
+};
+listen<{ state: RecState; reason?: string | null }>("recording", ({ payload }) => {
+  setRecording(payload.state);
+  const why = payload.reason && REC_OFF[payload.reason];
+  if (why) toast(t(why), 5000);
+});
+listen<{ files: number; error: string | null }>("recording-saved", ({ payload }) => {
+  if (payload.error) toast(t("rec.failed", { e: payload.error }), 6000);
+  else toast(t(payload.files ? "rec.saved" : "rec.empty"));
+});
+
+// Shared side: the viewer asks to record or for a screenshot, one question at
+// a time; null = answered or taken back.
+listen<{ id: number; shot: boolean } | null>("recording-asked", ({ payload }) => {
+  const dlg = $<HTMLDialogElement>("#record-dlg");
+  if (!payload || !session) return dlg.close();
+  const { id, shot } = payload;
+  $("#r-title").textContent = t(shot ? "rec.askShotTitle" : "rec.askTitle");
+  $("#r-text").textContent = t(shot ? "rec.askShotText" : "rec.askText", { name: nameOf(session.peer, session.peer_name) });
+  const answer = (allow: boolean) => {
+    dlg.close();
+    invoke(shot ? "answer_screenshot" : "answer_recording", { id, allow }).catch((e) => toast(String(e)));
+  };
+  $("#r-accept").onclick = () => answer(true);
+  $("#r-reject").onclick = () => answer(false);
+  dlg.oncancel = (e) => {
+    e.preventDefault();
+    answer(false);
+  };
+  if (!dlg.open) dlg.showModal();
+  // A stray Enter must not say yes.
+  $("#r-reject").focus();
+});
 
 // The toolbar hides itself; it comes back when the mouse nears the top edge.
 const pillWrap = $("#pill-wrap");
@@ -1737,6 +1955,11 @@ getCurrentWebview().onDragDropEvent(async (e) => {
 listen<FileOffer>("file-sending", ({ payload }) => {
   upsert("out", payload.id, { ...offerName(payload), total: payload.total_bytes, note: "file.waiting" });
 });
+listen("file-clip-too-many", () => toast(t("file.clipTooMany")));
+listen("image-clip-too-big", () => toast(t("file.clipPictureTooBig")));
+listen<{ ok: boolean }>("file-clip-recycled", ({ payload }) =>
+  toast(t(payload.ok ? "file.clipRecycled" : "file.clipKept"), 8000),
+);
 listen<number>("file-accepted", ({ payload }) => {
   upsert("out", payload, { state: "active", note: "file.sending" });
 });
@@ -1827,6 +2050,10 @@ function dropAllOffers() {
 }
 
 listen<FileOffer>("file-offer", ({ payload }) => {
+  if (payload.auto) {
+    upsert("in", payload.id, { ...offerName(payload), total: payload.total_bytes, state: "active" });
+    return;
+  }
   offers.push(payload);
   if (offers.length > 1) renderQueued();
   else showOffer();
@@ -1835,9 +2062,10 @@ listen<{ id: number; done: number; total: number }>("file-progress", ({ payload 
   const t = transfers.get(keyOf("in", payload.id));
   if (t && t.state === "active") upsert("in", payload.id, { done: payload.done });
 });
-listen<{ id: number; paths: string[] }>("file-received", ({ payload }) => {
+listen<{ id: number; paths: string[]; paste?: boolean }>("file-received", ({ payload }) => {
   upsert("in", payload.id, { state: "done", note: "file.downloaded" });
-  toast(t("file.saved", { n: payload.paths.length }));
+  // A paste of the shared clipboard is not something to announce.
+  if (!payload.paste) toast(t("file.saved", { n: payload.paths.length }));
 });
 listen<{ id: number; error: string }>("file-failed", ({ payload }) => {
   upsert("in", payload.id, { state: "failed", note: "file.failed" });
@@ -1875,6 +2103,7 @@ async function init() {
     closeSide,
     current: () => session,
   });
+  lan = await invoke<LanInfo>("lan_info");
   // Renders the home page and the lists too.
   applyLang();
   node = await invoke<NodeInfo | null>("node_info");

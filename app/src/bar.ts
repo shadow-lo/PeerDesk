@@ -42,6 +42,8 @@ initLang();
 let session: SessionInfo | null = null;
 let watching = false;
 let local = false;
+let recorded = false;
+let shot = false;
 
 function render() {
   if (!session) return;
@@ -61,6 +63,9 @@ function render() {
         : t("bar.off", { perm });
   }
   $("#hb-dot").classList.toggle("on", watching);
+  // One place for both: the screenshot shows for a few seconds.
+  $("#hb-shot").hidden = !shot;
+  $("#hb-rec").hidden = !recorded || shot;
   // Only the name is shown; the state is in the dot's tooltip.
   $("#hb-dot").title = t(
     local
@@ -131,6 +136,17 @@ listen<boolean>("local-priority", ({ payload }) => {
   local = payload;
   render();
 });
+// The viewer records this screen: the sign stays as long as it does, and a
+// click on it takes the permission back.
+listen<boolean>("peer-recording", ({ payload }) => {
+  recorded = payload;
+  render();
+});
+listen<boolean>("peer-screenshot", ({ payload }) => {
+  shot = payload;
+  render();
+});
+$("#hb-rec").onclick = () => invoke("stop_peer_recording").catch((e) => console.warn(e));
 // Chosen in the main window's settings.
 listen<string>("language", ({ payload }) => {
   setLang(payload === "en" ? "en" : "tr");
@@ -140,6 +156,8 @@ listen<string>("language", ({ payload }) => {
 async function init() {
   session = await invoke<SessionInfo | null>("session_info");
   if (!session) return;
+  // It may have begun before this window was listening.
+  recorded = await invoke<boolean>("peer_recording");
   const [settings, app] = await Promise.all([
     invoke<{ language: string; devices: { id: string; name: string; remote_name: string }[] }>("get_settings"),
     invoke<{ system_lang: string }>("app_info"),
