@@ -236,6 +236,40 @@ pub enum ControlMessage {
     WakeInfo {
         macs: Vec<[u8; 6]>,
     },
+    /// Viewer → host: may I record your screen? Nothing is recorded until a yes.
+    RecordingRequest {
+        /// Numbers the viewer's requests, so a late answer is not taken for
+        /// the answer to another one.
+        id: u32,
+    },
+    /// Host → viewer: the answer to a [`Self::RecordingRequest`]. A no after a
+    /// yes takes it back: stop recording.
+    RecordingAnswer {
+        id: u32,
+        allowed: bool,
+    },
+    /// Viewer → host: the recording ended, or the request is taken back.
+    RecordingStopped {
+        id: u32,
+    },
+    /// Viewer → host: may I take a screenshot? None is taken until a yes.
+    /// Its ids are numbered together with the recording requests'.
+    ScreenshotRequest {
+        id: u32,
+    },
+    /// Host → viewer: the answer to a [`Self::ScreenshotRequest`]; a yes is
+    /// good for one picture.
+    ScreenshotAnswer {
+        id: u32,
+        allowed: bool,
+    },
+    /// Viewer → host: the request is taken back.
+    ScreenshotDropped {
+        id: u32,
+    },
+    /// Host → viewer: whether the window showing my screen must stay black in
+    /// other programs' captures. It must until told otherwise.
+    ProtectView(bool),
 }
 
 /// First thing on a side stream (a bidirectional stream opened after the
@@ -305,13 +339,14 @@ pub fn knows_cursor(version: &str) -> bool {
 /// What this build knows beyond the messages every protocol 9 peer knows: a
 /// number that only grows. 1: the messages for copied files
 /// ([`ControlMessage::ClipboardFiles`] and the three after it). 2: empty
-/// folders among them.
+/// folders among them. 3: the messages for recordings and screenshots
+/// ([`ControlMessage::RecordingRequest`] to [`ControlMessage::ProtectView`]).
 ///
 /// A release number cannot say this (as it does for [`can_reverse`]): a
 /// build made before the release still carries the number of the last one,
 /// which does not know them, and a release that came out meanwhile would
 /// carry the number written here.
-pub const FEATURES: u32 = 2;
+pub const FEATURES: u32 = 3;
 
 /// The version a hello carries: the release, with [`FEATURES`] as a fourth
 /// number. Older versions read the first three only.
@@ -344,6 +379,15 @@ pub fn knows_file_clipboard(version: &str) -> bool {
 /// which means nothing to an older viewer.
 pub fn knows_empty_folders(version: &str) -> bool {
     features(version) >= 2
+}
+
+/// Does the peer that sent `version` in its hello know
+/// [`ControlMessage::RecordingRequest`] and the six messages after it? An
+/// older one passes them over without a word, so a question would never be
+/// answered. The sharing side says so with the [`ControlMessage::ProtectView`]
+/// it greets the viewer with; the viewer asks for nothing before it got one.
+pub fn knows_recording(version: &str) -> bool {
+    features(version) >= 3
 }
 
 fn at_least(version: &str, wanted: (u32, u32, u32)) -> bool {
@@ -506,7 +550,11 @@ impl ControlMessage {
             | Self::FrameAck { .. }
             | Self::Input(_)
             | Self::ViewerPointer { .. }
-            | Self::ReverseAnswer(_) => SentBy::Viewer,
+            | Self::ReverseAnswer(_)
+            | Self::RecordingRequest { .. }
+            | Self::RecordingStopped { .. }
+            | Self::ScreenshotRequest { .. }
+            | Self::ScreenshotDropped { .. } => SentBy::Viewer,
             Self::ScreenStarted(_)
             | Self::ScreenStopped { .. }
             | Self::HostStats(_)
@@ -515,7 +563,10 @@ impl ControlMessage {
             | Self::Cursor(_)
             | Self::InputBlocked(_)
             | Self::ReverseRequest
-            | Self::WakeInfo { .. } => SentBy::Host,
+            | Self::WakeInfo { .. }
+            | Self::RecordingAnswer { .. }
+            | Self::ScreenshotAnswer { .. }
+            | Self::ProtectView(_) => SentBy::Host,
             Self::Ping { .. }
             | Self::Pong { .. }
             | Self::Text(_)
@@ -780,12 +831,15 @@ mod tests {
         assert_eq!(features(&hello), FEATURES);
         assert!(knows_file_clipboard(&hello) && knows_empty_folders(&hello));
         assert!(knows_file_clipboard("0.9.3.1") && !knows_empty_folders("0.9.3.1"));
+        assert!(knows_recording(&hello));
+        // 0.9.4 says 2: it passes over a question about a recording.
+        assert!(knows_empty_folders("0.9.4.2") && !knows_recording("0.9.4.2"));
         // Older versions go by the first three numbers, as before.
         assert!(can_reverse(&hello) && knows_cursor(&hello));
         // A release number alone says nothing, however high.
         for old in ["0.9.3", "1.0.0", "", "0.9.3.x", "0.9.3."] {
             assert_eq!(features(old), 0, "{old}");
-            assert!(!knows_file_clipboard(old));
+            assert!(!knows_file_clipboard(old) && !knows_recording(old));
         }
     }
 
@@ -813,6 +867,13 @@ mod tests {
             len: 0,
         };
         assert_eq!(image.encode().unwrap()[0], last_old + 5);
+        // Where 0.9.4 has it: nothing may ever come before it.
+        let wake = ControlMessage::WakeInfo { macs: Vec::new() };
+        assert_eq!(wake.encode().unwrap()[0], last_old + 6);
+        let ask = ControlMessage::RecordingRequest { id: 0 };
+        assert_eq!(ask.encode().unwrap()[0], last_old + 7);
+        let protect = ControlMessage::ProtectView(true);
+        assert_eq!(protect.encode().unwrap()[0], last_old + 13);
     }
 
     #[test]
