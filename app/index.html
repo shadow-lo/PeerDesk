@@ -81,6 +81,13 @@
           </div>
         </header>
 
+        <div class="notice" id="admin-notice" role="status" hidden>
+          <i data-icon="info" data-size="16"></i>
+          <span class="notice-text" data-admin="text"></span>
+          <button class="ghost small" data-admin="fix"></button>
+          <button class="win-btn notice-close" id="admin-notice-close" data-i18n-title="common.close"><i data-icon="x" data-size="14"></i></button>
+        </div>
+
         <div class="notice" id="version-notice" role="status" hidden>
           <i data-icon="info" data-size="16"></i>
           <span class="notice-text" id="version-notice-text"></span>
@@ -237,8 +244,12 @@
               <label class="switch"><input type="checkbox" id="s-restricted" /><span></span></label>
             </div>
             <div class="set-row">
-              <div class="set-text"><strong data-i18n="set.fullAccess"></strong><p data-i18n="set.fullAccessHint"></p></div>
+              <div class="set-text"><strong data-i18n="set.fullAccess"></strong><p data-i18n="set.fullAccessHint"></p><p class="full-risk" data-i18n="set.fullAccessRisk"></p></div>
               <label class="switch"><input type="checkbox" id="s-full" /><span></span></label>
+            </div>
+            <div class="set-row" id="s-full-fix" hidden>
+              <div class="set-text"><p class="full-risk" data-admin="text"></p></div>
+              <button class="ghost small" data-admin="fix"></button>
             </div>
           </div>
           <div class="set-title" data-i18n="set.unattended"></div>

@@ -6,6 +6,14 @@ başlasın. İngilizce arayüz ve GitHub sürüm sayfaları İngilizce notları
 CHANGELOG.en.md'den alır; iki dosyayı birlikte güncelle (aynı sürümler, aynı
 sayıda madde; bir test bunu denetler).
 
+## 0.9.5
+
+- Tam erişim artık çok daha güvenli: yönetici pencerelerine yalnızca izin verdiğin cihazın imzaladığı tıklama ve tuşlar gider, bilgisayarındaki başka bir program araya giremez (iki tarafta da 0.9.5 gerekir).
+- Tam erişim açıksa güncellemeden sonra bir kez yeniden izin vermen gerekir: ana sayfadaki "Yeniden izin ver" düğmesine bas; eski yardımcı program da böylece kaldırılır.
+- Tam erişimin riski Ayarlar'da açıkça yazıyor; kapattığın hâlde yardımcı programı bilgisayarda kaldıysa PeerDesk bunu söylüyor ve tek düğmeyle kaldırıyor.
+- Başka bir program artık yardımcının yerini alıp tam erişimin başlamasını engelleyemez.
+- Ayarlar: başka bir sekmeye geçince ya da ayarlar yeniden açılınca sayfa en baştan başlıyor.
+
 ## 0.9.4
 
 - Dosya ve klasörleri bir bilgisayarda kopyalayıp ya da kesip diğerinde yapıştırabilirsin: masaüstüne, klasörlere ve tarayıcı gibi uygulamalara, iki yönde; "Kopyala / yapıştır" izni yeter (iki tarafta da 0.9.4 gerekir).

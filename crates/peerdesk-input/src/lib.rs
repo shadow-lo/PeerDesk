@@ -12,10 +12,10 @@ pub use keymap::code_to_scancode;
 pub use peerdesk_proto::{BlockedBy, CursorShape, InputEvent, MouseButton};
 #[cfg(windows)]
 pub use windows::{
-    Injector, KeyGrab, LOCAL_PRIORITY, LocalInputWatch, MonitorRect, RECORD, Relay, cursor_shape,
-    enable_dpi_awareness, give_focus_back, hand_keyboard_over, inject, input_blocked,
+    Injector, KeyGrab, LOCAL_PRIORITY, LocalInputWatch, MonitorRect, cursor_shape,
+    enable_dpi_awareness, forget_local_input, give_focus_back, hand_keyboard_over, input_blocked,
     local_input_active, local_input_mark, monitor_rect, monitors, mouse_button_down,
-    note_local_input, runs_as_admin, set_relay, window_takes_input,
+    note_local_input, runs_as_admin, window_takes_input,
 };
 
 /// Map a normalised `0.0..=1.0` coordinate to a pixel on a `size`-pixel axis.

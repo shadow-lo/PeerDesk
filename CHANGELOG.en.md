@@ -5,6 +5,14 @@ it speaks English; CHANGELOG.md has the Turkish ones. Keep both files in step:
 same versions, same items (a test checks the count), one sentence per item,
 starting with `- `.
 
+## 0.9.5
+
+- Full access is much safer now: only clicks and keys signed by a device you allowed reach administrator windows, and no other program on your computer can step in between (both sides need 0.9.5).
+- If full access is on, you have to allow it once more after the update: press "Allow again" on the home page; that also removes the old helper program.
+- The settings say plainly what the risk of full access is; if its helper program is still there after you switched it off, PeerDesk tells you and removes it with one button.
+- Another program can no longer take the helper's place and keep full access from starting.
+- Settings: after changing to another tab, or opening the settings again, the page starts at the top.
+
 ## 0.9.4
 
 - Copy or cut files and folders on one computer and paste them on the other: on the desktop, in folders and into programs such as browsers, in both directions; the "Copy / paste" permission is enough (both sides need 0.9.4).

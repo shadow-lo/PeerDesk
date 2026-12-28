@@ -209,7 +209,8 @@ async fn save_settings(app: AppHandle, core: State<'_, Arc<Core>>, settings: Set
 /// Full access for the devices that have it (`Device::full_access`), from now on: "on", "limited" (on, but
 /// this Windows account cannot open administrators' windows), "declined"
 /// (the person said no to Windows' question), "connected" (not while someone
-/// is connected) or "off".
+/// is connected), "off", or "left" (off, but the administrator helper is still
+/// there: nobody allowed its removal).
 #[tauri::command]
 async fn set_full_access(core: State<'_, Arc<Core>>, on: bool) -> R<&'static str> {
     let core = core.inner().clone();
@@ -219,7 +220,8 @@ async fn set_full_access(core: State<'_, Arc<Core>>, on: bool) -> R<&'static str
         if core.is_host() {
             return Ok("connected");
         }
-        let setup = tauri::async_runtime::spawn_blocking(move || admin::install(window))
+        let grant = core.admin_grant(None).map_err(err)?;
+        let setup = tauri::async_runtime::spawn_blocking(move || admin::install(window, &grant))
             .await
             .map_err(|e| e.to_string())?
             .map_err(err)?;
@@ -238,16 +240,27 @@ async fn set_full_access(core: State<'_, Arc<Core>>, on: bool) -> R<&'static str
         core.check_full_access();
         // Windows asks before the helper goes. Not while someone is connected:
         // the question would blank the screen for a viewer who cannot answer
-        // it. What stays behind is not used, and goes the next time.
-        if !core.is_host() && admin::installed() {
-            tauri::async_runtime::spawn_blocking(move || {
-                if let Err(e) = admin::remove(window) {
-                    tracing::warn!("removing the administrator helper: {e:#}");
-                }
-            });
+        // it.
+        if !core.is_host() {
+            let removed = tauri::async_runtime::spawn_blocking(move || admin::remove(window)).await;
+            if let Ok(Err(e)) = removed {
+                tracing::warn!("removing the administrator helper: {e:#}");
+            }
+        }
+        if admin::remains() {
+            answer = "left";
         }
     }
     Ok(answer)
+}
+
+/// Does the administrator helper fit the settings, or is there something the
+/// person here should do about it?
+#[tauri::command]
+async fn admin_helper_state(core: State<'_, Arc<Core>>) -> R<admin::State> {
+    let grant = core.admin_grant(None).map_err(err)?;
+    let on = core.settings.lock().unwrap().full_access;
+    Ok(admin::state(on, &grant))
 }
 
 /// The monitors to choose from for `Settings::share_monitor`.
@@ -294,8 +307,29 @@ fn set_unattended(
 }
 
 /// Give a device full access, or take it away, at once if it is connected.
+/// The administrator helper has to be told of a new one, so Windows asks.
+/// Fails with "declined" (the person said no) or "connected" (not while
+/// someone is connected: they could not see or answer the question).
 #[tauri::command]
-fn set_device_full_access(core: State<'_, Arc<Core>>, id: String, on: bool) -> R<Vec<Device>> {
+async fn set_device_full_access(
+    core: State<'_, Arc<Core>>,
+    id: String,
+    on: bool,
+) -> R<Vec<Device>> {
+    if on && core.settings.lock().unwrap().full_access {
+        let grant = core.admin_grant(Some(&id)).map_err(err)?;
+        if core.is_host() {
+            return Err("connected".into());
+        }
+        let window = core.main_handle().unwrap_or(0);
+        let setup = tauri::async_runtime::spawn_blocking(move || admin::install(window, &grant))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(err)?;
+        if setup == admin::Setup::Declined {
+            return Err("declined".into());
+        }
+    }
     let devices = {
         let mut s = core.settings.lock().unwrap();
         s.set_device_full_access(&id, on).map_err(err)?;
@@ -639,7 +673,7 @@ pub fn run() {
                 return;
             }
             // Full access: as administrator (admin.rs).
-            Some(admin::SETUP) => std::process::exit(admin::setup_main()),
+            Some(admin::SETUP) => std::process::exit(admin::setup_main(args.next())),
             Some(admin::REMOVE) => std::process::exit(admin::remove_main()),
             Some(admin::HELPER) => std::process::exit(admin::helper_main()),
             _ => {}
@@ -762,6 +796,7 @@ pub fn run() {
             get_settings,
             save_settings,
             set_full_access,
+            admin_helper_state,
             list_monitors,
             update_device,
             remove_device,

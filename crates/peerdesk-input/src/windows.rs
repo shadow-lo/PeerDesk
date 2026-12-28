@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     sync::{
-        Mutex, OnceLock, RwLock,
+        Mutex, OnceLock,
         atomic::{AtomicIsize, AtomicU64, Ordering},
     },
     thread::JoinHandle,
@@ -227,6 +227,12 @@ pub fn note_local_input() {
     LAST_LOCAL_INPUT.store(now.max(1), Ordering::Relaxed);
 }
 
+/// The viewer took the control back in the administrator helper: here, too,
+/// the person at this computer counts as idle.
+pub fn forget_local_input() {
+    LAST_LOCAL_INPUT.store(0, Ordering::Relaxed);
+}
+
 fn epoch() -> Instant {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     *EPOCH.get_or_init(Instant::now)
@@ -295,8 +301,9 @@ pub fn mouse_button_down() -> bool {
 
 /// Why the viewer's keys do nothing here right now, if so. `reach_own`: this
 /// viewer may use PeerDesk's own windows ([`Injector::set_reach_own_windows`]).
+/// `helped`: its input goes through the administrator helper.
 #[allow(unsafe_code)]
-pub fn input_blocked(reach_own: bool) -> Option<BlockedBy> {
+pub fn input_blocked(reach_own: bool, helped: bool) -> Option<BlockedBy> {
     // SAFETY: plain window queries.
     let front = unsafe { GetForegroundWindow() };
     if front.is_invalid() {
@@ -305,7 +312,7 @@ pub fn input_blocked(reach_own: bool) -> Option<BlockedBy> {
     if is_ours(front) {
         return (!reach_own).then_some(BlockedBy::PeerDesk);
     }
-    if RELAY.read().unwrap().is_some() {
+    if helped {
         return None; // the administrator helper reaches every window
     }
     let mut pid = 0;
@@ -1147,14 +1154,9 @@ fn key(scancode: u16, extended: bool, down: bool) -> INPUT {
 
 #[allow(unsafe_code)]
 fn send(inputs: &[INPUT]) -> Result<()> {
-    if inputs.is_empty() || relayed(inputs) {
+    if inputs.is_empty() {
         return Ok(());
     }
-    send_here(inputs)
-}
-
-#[allow(unsafe_code)]
-fn send_here(inputs: &[INPUT]) -> Result<()> {
     // SAFETY: `inputs` is a valid slice of fully initialised INPUT structs.
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
@@ -1163,83 +1165,6 @@ fn send_here(inputs: &[INPUT]) -> Result<()> {
         bail!("input blocked by Windows (elevated window or secure desktop?)");
     }
     Ok(())
-}
-
-/// Takes encoded input for the administrator helper ([`inject`] there);
-/// `false` when the helper is gone.
-pub type Relay = Box<dyn Fn(Vec<u8>) -> bool + Send + Sync>;
-static RELAY: RwLock<Option<Relay>> = RwLock::new(None);
-
-/// Send what the [`Injector`] does through a helper that runs as
-/// administrator, or (`None`) do it here again. Windows drops, without an
-/// error, what an ordinary process sends to an administrator's window
-/// (Task Manager, say).
-pub fn set_relay(relay: Option<Relay>) {
-    *RELAY.write().unwrap() = relay;
-}
-
-/// Hand `inputs` to the relay, if there is one that works.
-fn relayed(inputs: &[INPUT]) -> bool {
-    match RELAY.read().unwrap().as_ref() {
-        None => return false,
-        Some(relay) if relay(inputs.iter().flat_map(encode).collect()) => return true,
-        Some(_) => {}
-    }
-    tracing::warn!("the administrator helper ended; input goes the ordinary way");
-    set_relay(None);
-    false
-}
-
-/// Bytes of one encoded input: what it is, then four numbers.
-pub const RECORD: usize = 17;
-
-#[allow(unsafe_code)]
-fn encode(i: &INPUT) -> [u8; RECORD] {
-    // SAFETY: `type` says which member of the union is set; this crate makes
-    // only these two kinds.
-    let (kind, n) = unsafe {
-        if i.r#type == INPUT_MOUSE {
-            let m = i.Anonymous.mi;
-            (0, [m.dx as u32, m.dy as u32, m.mouseData, m.dwFlags.0])
-        } else {
-            let k = i.Anonymous.ki;
-            (1, [u32::from(k.wScan), k.dwFlags.0, 0, 0])
-        }
-    };
-    let mut out = [kind; RECORD];
-    for (to, n) in out[1..].as_chunks_mut().0.iter_mut().zip(n) {
-        *to = n.to_le_bytes();
-    }
-    out
-}
-
-fn decode(b: &[u8; RECORD]) -> Option<INPUT> {
-    let n = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-    match b[0] {
-        0 => Some(mouse(
-            n(1) as i32,
-            n(5) as i32,
-            n(9),
-            MOUSE_EVENT_FLAGS(n(13)),
-        )),
-        1 => {
-            let flags = KEYBD_EVENT_FLAGS(n(5));
-            Some(key(
-                n(1) as u16,
-                flags.contains(KEYEVENTF_EXTENDEDKEY),
-                !flags.contains(KEYEVENTF_KEYUP),
-            ))
-        }
-        _ => None,
-    }
-}
-
-/// In the administrator helper: do what a [`Relay`] was given.
-pub fn inject(record: &[u8; RECORD]) -> Result<()> {
-    match decode(record) {
-        Some(input) => send_here(&[input]),
-        None => bail!("unknown input record"),
-    }
 }
 
 #[cfg(test)]
@@ -1277,21 +1202,6 @@ mod tests {
         };
         assert_eq!(turn(ms(2000), &key, true), Turn::Local);
         assert_eq!(turn(ms(2000), &key, false), Turn::TakeBack);
-    }
-
-    #[test]
-    fn relayed_input_arrives_unchanged() {
-        for input in [
-            move_input(65535, 12),
-            button_input(MouseButton::Forward, true),
-            mouse(0, 0, (-120i32) as u32, MOUSEEVENTF_WHEEL),
-            key(0x5B, true, true),
-            key(0x1E, false, false),
-        ] {
-            let bytes = encode(&input);
-            assert_eq!(encode(&decode(&bytes).unwrap()), bytes);
-        }
-        assert!(decode(&[9; RECORD]).is_none());
     }
 
     #[test]

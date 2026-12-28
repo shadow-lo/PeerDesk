@@ -236,6 +236,26 @@ pub enum ControlMessage {
     WakeInfo {
         macs: Vec<[u8; 6]>,
     },
+    /// Host → viewer: sign your input from now on, over this challenge of the
+    /// administrator helper ([`Self::SealedInput`]). `None`: send it the
+    /// ordinary way; also the first thing a host sends, to say that it knows
+    /// these two messages. Only sent to a viewer that knows them too (see
+    /// [`knows_sealed_input`]).
+    SealInput(Option<[u8; 32]>),
+    /// [`Self::Input`], signed by the viewer's device.
+    SealedInput(SealedInput),
+}
+
+/// An input event signed with the key of the viewer's device, so that the
+/// administrator helper can tell who it is from. How: `sealed` in
+/// `peerdesk-net`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SealedInput {
+    /// Counts the events since the challenge, from 0, without gaps.
+    pub seq: u64,
+    pub event: InputEvent,
+    /// Ed25519, in two halves.
+    pub signature: [[u8; 32]; 2],
 }
 
 /// First thing on a side stream (a bidirectional stream opened after the
@@ -305,13 +325,14 @@ pub fn knows_cursor(version: &str) -> bool {
 /// What this build knows beyond the messages every protocol 9 peer knows: a
 /// number that only grows. 1: the messages for copied files
 /// ([`ControlMessage::ClipboardFiles`] and the three after it). 2: empty
-/// folders among them.
+/// folders among them. 3: [`ControlMessage::SealInput`] and
+/// [`ControlMessage::SealedInput`].
 ///
 /// A release number cannot say this (as it does for [`can_reverse`]): a
 /// build made before the release still carries the number of the last one,
 /// which does not know them, and a release that came out meanwhile would
 /// carry the number written here.
-pub const FEATURES: u32 = 2;
+pub const FEATURES: u32 = 3;
 
 /// The version a hello carries: the release, with [`FEATURES`] as a fourth
 /// number. Older versions read the first three only.
@@ -344,6 +365,12 @@ pub fn knows_file_clipboard(version: &str) -> bool {
 /// which means nothing to an older viewer.
 pub fn knows_empty_folders(version: &str) -> bool {
     features(version) >= 2
+}
+
+/// Does the peer that sent `version` in its hello know
+/// [`ControlMessage::SealInput`] and [`ControlMessage::SealedInput`]?
+pub fn knows_sealed_input(version: &str) -> bool {
+    features(version) >= 3
 }
 
 fn at_least(version: &str, wanted: (u32, u32, u32)) -> bool {
@@ -505,6 +532,7 @@ impl ControlMessage {
             | Self::RequestKeyframe
             | Self::FrameAck { .. }
             | Self::Input(_)
+            | Self::SealedInput(_)
             | Self::ViewerPointer { .. }
             | Self::ReverseAnswer(_) => SentBy::Viewer,
             Self::ScreenStarted(_)
@@ -515,6 +543,7 @@ impl ControlMessage {
             | Self::Cursor(_)
             | Self::InputBlocked(_)
             | Self::ReverseRequest
+            | Self::SealInput(_)
             | Self::WakeInfo { .. } => SentBy::Host,
             Self::Ping { .. }
             | Self::Pong { .. }
@@ -813,6 +842,16 @@ mod tests {
             len: 0,
         };
         assert_eq!(image.encode().unwrap()[0], last_old + 5);
+        let wake = ControlMessage::WakeInfo { macs: Vec::new() };
+        assert_eq!(wake.encode().unwrap()[0], last_old + 6);
+        let seal = ControlMessage::SealInput(None);
+        assert_eq!(seal.encode().unwrap()[0], last_old + 7);
+        let sealed = ControlMessage::SealedInput(SealedInput {
+            seq: 0,
+            event: InputEvent::ReleaseAll,
+            signature: [[0; 32]; 2],
+        });
+        assert_eq!(sealed.encode().unwrap()[0], last_old + 8);
     }
 
     #[test]
