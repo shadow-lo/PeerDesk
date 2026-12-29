@@ -29,11 +29,11 @@ use windows::Win32::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
             KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
-            MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-            MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_LBUTTON,
-            VK_RBUTTON,
+            KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+            MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+            MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+            VIRTUAL_KEY, VK_LBUTTON, VK_RBUTTON,
         },
         WindowsAndMessaging::{
             CURSORINFO, CallNextHookEx, GA_ROOT, GetAncestor, GetClipCursor, GetCursorInfo,
@@ -523,7 +523,9 @@ fn turn(idle: Option<Duration>, ev: &InputEvent, repeat: bool) -> Turn {
     let meant = !repeat
         && matches!(
             ev,
-            InputEvent::MouseButton { down: true, .. } | InputEvent::Key { down: true, .. }
+            InputEvent::MouseButton { down: true, .. }
+                | InputEvent::Key { down: true, .. }
+                | InputEvent::Char(_)
         );
     match idle {
         None => Turn::Remote,
@@ -1003,6 +1005,8 @@ impl Injector {
                 self.release_all();
                 Ok(())
             }
+            InputEvent::Char(_) if !self.reach_own && own_window_has_focus() => Ok(()),
+            InputEvent::Char(c) => send(&typed(c)),
         }
     }
 
@@ -1152,6 +1156,39 @@ fn key(scancode: u16, extended: bool, down: bool) -> INPUT {
     }
 }
 
+/// The key presses that type `c` on any keyboard layout. Line breaks and tabs
+/// are the keys: programs act on those, not on the characters. Nothing for
+/// other control characters.
+fn typed(c: char) -> Vec<INPUT> {
+    const ENTER: u16 = 0x1C;
+    const TAB: u16 = 0x0F;
+    let tap = |scancode| vec![key(scancode, false, true), key(scancode, false, false)];
+    match c {
+        '\n' | '\r' => return tap(ENTER),
+        '\t' => return tap(TAB),
+        c if c.is_control() => return Vec::new(),
+        _ => {}
+    }
+    let unit = |unit: u16, flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: KEYEVENTF_UNICODE | flags,
+                time: 0,
+                dwExtraInfo: OUR_INPUT,
+            },
+        },
+    };
+    // Both halves of a pair (an emoji) go down before they come up.
+    let mut buf = [0; 2];
+    let units = c.encode_utf16(&mut buf);
+    let down = units.iter().map(|u| unit(*u, KEYBD_EVENT_FLAGS(0)));
+    let up = units.iter().map(|u| unit(*u, KEYEVENTF_KEYUP));
+    down.chain(up).collect()
+}
+
 #[allow(unsafe_code)]
 fn send(inputs: &[INPUT]) -> Result<()> {
     if inputs.is_empty() {
@@ -1202,6 +1239,39 @@ mod tests {
         };
         assert_eq!(turn(ms(2000), &key, true), Turn::Local);
         assert_eq!(turn(ms(2000), &key, false), Turn::TakeBack);
+        // Typing on a phone means it as much as a key does.
+        assert_eq!(turn(ms(900), &InputEvent::Char('a'), false), Turn::Local);
+        assert_eq!(
+            turn(ms(2000), &InputEvent::Char('a'), false),
+            Turn::TakeBack
+        );
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn characters_become_key_presses() {
+        let keys = |c| -> Vec<(u16, u32)> {
+            typed(c)
+                .iter()
+                // SAFETY: `typed` makes keyboard input only.
+                .map(|i| unsafe { (i.Anonymous.ki.wScan, i.Anonymous.ki.dwFlags.0) })
+                .collect()
+        };
+        let (unicode, up) = (KEYEVENTF_UNICODE.0, KEYEVENTF_KEYUP.0);
+        assert_eq!(keys('ğ'), [(0x11F, unicode), (0x11F, unicode | up)]);
+        assert_eq!(
+            keys('😀'),
+            [
+                (0xD83D, unicode),
+                (0xDE00, unicode),
+                (0xD83D, unicode | up),
+                (0xDE00, unicode | up),
+            ]
+        );
+        let scan = KEYEVENTF_SCANCODE.0;
+        assert_eq!(keys('\n'), [(0x1C, scan), (0x1C, scan | up)]);
+        assert_eq!(keys('\t'), [(0x0F, scan), (0x0F, scan | up)]);
+        assert!(keys('\u{8}').is_empty() && keys('\0').is_empty());
     }
 
     #[test]

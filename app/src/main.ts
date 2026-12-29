@@ -15,6 +15,7 @@ import {
 import { initLang, isLang, LANGS, locale, pickLang, setLang, t, tSaved, type Key } from "./i18n";
 import { initHistory, renderHistoryRow } from "./history";
 import { hydrateIcons, icon } from "./icons";
+import { idFrom, inviteLink, qrSvg } from "./invite";
 import { checkForUpdate, checkNow, showWhatsNew } from "./update";
 import { getTheme, initTheme, setTheme, type Theme } from "./theme";
 import { renderTransferList, type Transfer, transferName } from "./transfers";
@@ -472,6 +473,22 @@ const e2eDlg = $<HTMLDialogElement>("#e2e-dlg");
 $("#chip-e2e").onclick = () => e2eDlg.showModal();
 $("#e2e-ok").onclick = () => e2eDlg.close();
 
+const inviteDlg = $<HTMLDialogElement>("#invite-dlg");
+$("#open-invite").onclick = () => {
+  if (!node) return toast(t("net.starting"));
+  closeSide();
+  const link = inviteLink(node.id);
+  $("#invite-link").textContent = link;
+  $("#invite-qr").innerHTML = qrSvg(link);
+  inviteDlg.showModal();
+};
+$("#invite-close").onclick = () => inviteDlg.close();
+$("#invite-copy").onclick = async () => {
+  await navigator.clipboard.writeText($("#invite-link").textContent ?? "");
+  inviteDlg.close();
+  toast(t("invite.copied"), 1800);
+};
+
 /** IP chip: straight to the setting behind it. */
 $("#chip-mode").onclick = () => {
   openSettings("security");
@@ -626,7 +643,7 @@ function editDevice(d?: Device) {
   $("#d-remote").textContent = d?.remote_name
     ? t("dev.ownName", { name: d.remote_name })
     : "";
-  input("#d-id").value = d?.id ?? input("#peer-id").value.trim();
+  input("#d-id").value = d?.id ?? idFrom(input("#peer-id").value);
   input("#d-id").disabled = !!d;
   $("#d-error").hidden = true;
   fillUnattended(d?.unattended ?? null);
@@ -639,7 +656,7 @@ function editDevice(d?: Device) {
   if (canWake)
     void invoke<string>("wake_address", { id: d.id }).then((a) => (input("#d-wake-address").value = address = a));
   $("#d-save").onclick = async () => {
-    const id = input("#d-id").value.trim();
+    const id = idFrom(input("#d-id").value);
     if (!id) return;
     const newAddress = input("#d-wake-address").value.trim();
     if (canWake && newAddress !== address) {
@@ -781,7 +798,7 @@ function connectTo(id: string) {
 }
 
 async function connect(peer: string) {
-  peer = peer.trim();
+  peer = idFrom(peer);
   const errEl = $("#connect-error");
   errEl.hidden = true;
   $("#connect-wake").hidden = true;
@@ -831,6 +848,38 @@ async function connect(peer: string) {
 }
 
 $("#connect").onclick = () => connect(input("#peer-id").value);
+// A pasted invite link: only its ID stays in the box.
+input("#peer-id").oninput = () => {
+  const id = idFrom(input("#peer-id").value);
+  if (id !== input("#peer-id").value.trim()) input("#peer-id").value = id;
+};
+
+const linkDlg = $<HTMLDialogElement>("#link-dlg");
+/** Opened from an invite link: any page can hold one, so the person here is asked first. */
+async function openLink() {
+  const link = await invoke<{ id: string | null } | null>("take_link");
+  if (!link) return;
+  if (!link.id) return toast(t("invite.bad"));
+  if (session) return toast(t("conn.alreadyOpen"));
+  if (connecting) return toast(t("home.waiting"));
+  const { id } = link;
+  if (id === node?.id) return toast(t("conn.ownId"));
+  // The whole ID: a short one can be made to look like another.
+  $("#link-id").textContent = id;
+  const known = deviceOf(id) ? nameOf(id) : "";
+  $("#link-name").textContent = known;
+  $("#link-name").hidden = !known;
+  $("#link-connect").onclick = () => {
+    linkDlg.close();
+    // Pressed again, "connect" would cancel what began meanwhile.
+    if (!connecting) connectTo(id);
+  };
+  // On "Cancel" at first: an Enter meant for the browser must not connect.
+  if (!linkDlg.open) linkDlg.showModal();
+  $("#link-cancel").focus();
+}
+$("#link-cancel").onclick = () => linkDlg.close();
+listen("link-opened", () => void openLink());
 input("#peer-id").onkeydown = (e) => {
   if (e.key === "Enter") $("#connect").click();
 };
@@ -838,8 +887,8 @@ input("#peer-id").onkeydown = (e) => {
 // ----- settings -----
 
 // Chosen on the toolbar over the other side's screen.
-listen<string>("system-keys", ({ payload }) => {
-  settings.system_keys = payload;
+listen<Partial<Settings>>("toolbar-choice", ({ payload }) => {
+  Object.assign(settings, payload);
   if (settingsDlg.open) fillSettings();
 });
 
@@ -1788,6 +1837,7 @@ async function init() {
   updateReady = await invoke<string | null>("update_ready");
   renderUpdateReady();
   void checkAdminHelper();
+  void openLink();
   await welcome();
   // Otherwise autoupdate.rs looks in the background.
   if (!(settings.auto_update && app.self_update)) void checkForUpdate(() => session !== null);

@@ -499,7 +499,8 @@ mod imp {
     // ----- what the two say to each other -----
 
     /// App to helper. The helper answers [`ToHelper::Begin`] with its
-    /// challenge, and then sends one byte whenever something happens.
+    /// challenge and [`KNOWS_TEXT`], and then sends one byte whenever something
+    /// happens.
     #[derive(Debug, Serialize, Deserialize)]
     enum ToHelper {
         /// This device is connected.
@@ -515,6 +516,11 @@ mod imp {
     const LOCAL_INPUT: u8 = 1;
     /// The viewer took the control back.
     const TAKEN_BACK: u8 = 2;
+    /// Right behind the challenge: this helper knows [`InputEvent::Char`]. One
+    /// put in place by 0.9.5 does not say it, and would end over a character.
+    /// It stays until an administrator allows something again, so this is no
+    /// reason for a new [`FORMAT`].
+    const KNOWS_TEXT: u8 = 3;
 
     /// Far more than any [`ToHelper`] takes.
     const MAX_FRAME: usize = 512;
@@ -542,8 +548,8 @@ mod imp {
     }
 
     /// Start the helper for the connected `device` and wait until it is on the
-    /// line. With it comes the challenge the device has to sign.
-    pub async fn connect(device: NodeId) -> Result<(NamedPipeServer, [u8; 32])> {
+    /// line.
+    pub async fn connect(device: NodeId) -> Result<(NamedPipeServer, Hello)> {
         let sid = user()?;
         let name = pipe_name(&sid);
         // Another program must not be there first. Right after a session the
@@ -571,21 +577,39 @@ mod imp {
             "not our helper on the pipe"
         );
         let mut pipe = pipe;
-        let challenge = tokio::time::timeout(START_TIMEOUT, begin(&mut pipe, device))
+        let hello = tokio::time::timeout(START_TIMEOUT, begin(&mut pipe, device))
             .await
             .context("the helper did not answer")??;
-        Ok((pipe, challenge))
+        Ok((pipe, hello))
+    }
+
+    /// What the helper says first.
+    pub struct Hello {
+        /// What the device has to sign.
+        pub challenge: [u8; 32],
+        /// It takes [`InputEvent::Char`].
+        pub knows_text: bool,
     }
 
     async fn begin<P: AsyncRead + AsyncWrite + Unpin>(
         pipe: &mut P,
         device: NodeId,
-    ) -> Result<[u8; 32]> {
+    ) -> Result<Hello> {
         let device = *device.as_bytes();
         pipe.write_all(&frame(&ToHelper::Begin { device })).await?;
         let mut challenge = [0; 32];
         pipe.read_exact(&mut challenge).await?;
-        Ok(challenge)
+        // Written together with the challenge, so it is here already if it
+        // comes at all.
+        let next = tokio::time::timeout(Duration::from_millis(100), pipe.read_u8()).await;
+        let knows_text = matches!(next, Ok(Ok(KNOWS_TEXT)));
+        if matches!(next, Ok(Ok(LOCAL_INPUT))) {
+            peerdesk_input::note_local_input();
+        }
+        Ok(Hello {
+            challenge,
+            knows_text,
+        })
     }
 
     /// The way to the helper; it ends when this is dropped.
@@ -932,7 +956,9 @@ mod imp {
                                     "this device has no full access"
                                 );
                                 let new = Opener::new(device, allowed.host)?;
-                                to.write_all(&new.challenge()).await?;
+                                let mut hello = new.challenge().to_vec();
+                                hello.push(KNOWS_TEXT);
+                                to.write_all(&hello).await?;
                                 opener = Some(new);
                             }
                             (ToHelper::Share(monitor), Some(_)) => hands.share(monitor),
@@ -1167,20 +1193,35 @@ mod imp {
         #[tokio::test]
         async fn the_helper_does_what_the_device_signed() {
             let (mut app, notes, task) = helper();
-            let challenge = begin(&mut app, key(2).public()).await.unwrap();
-            let mut sealer = Sealer::new(key(2), key(1).public(), challenge);
+            let hello = begin(&mut app, key(2).public()).await.unwrap();
+            assert!(hello.knows_text);
+            let mut sealer = Sealer::new(key(2), key(1).public(), hello.challenge);
             let (mut link, served) = serve(app);
             // Counted, but not done: nothing is shared yet, and later again.
             assert!(link.pass(sealer.seal(click(true))));
             link.share(Some(0));
             assert!(link.pass(sealer.seal(click(true))));
             assert!(link.pass(sealer.seal(click(false))));
+            assert!(link.pass(sealer.seal(InputEvent::Char('ğ'))));
             link.share(None);
             assert!(link.pass(sealer.seal(click(true))));
             drop(link);
             served.await.unwrap();
             task.await.unwrap().unwrap();
-            assert_eq!(notes.0.lock().unwrap().1, [click(true), click(false)]);
+            assert_eq!(
+                notes.0.lock().unwrap().1,
+                [click(true), click(false), InputEvent::Char('ğ')]
+            );
+        }
+
+        /// One that 0.9.5 put in place sends the challenge and nothing more.
+        #[tokio::test]
+        async fn an_older_helper_does_not_know_characters() {
+            let (mut app, mut old) = tokio::io::duplex(4096);
+            old.write_all(&[7; 32]).await.unwrap();
+            let hello = begin(&mut app, key(2).public()).await.unwrap();
+            assert_eq!(hello.challenge, [7; 32]);
+            assert!(!hello.knows_text);
         }
 
         /// A program in the app's place, with everything the app has: its key,
@@ -1190,8 +1231,8 @@ mod imp {
             // The computer's own key, and one that the program made up.
             for forger in [1, 3] {
                 let (mut app, notes, task) = helper();
-                let challenge = begin(&mut app, key(2).public()).await.unwrap();
-                let mut sealer = Sealer::new(key(forger), key(1).public(), challenge);
+                let hello = begin(&mut app, key(2).public()).await.unwrap();
+                let mut sealer = Sealer::new(key(forger), key(1).public(), hello.challenge);
                 let (mut link, _served) = serve(app);
                 link.share(Some(0));
                 link.pass(sealer.seal(click(true)));
@@ -1204,7 +1245,7 @@ mod imp {
             assert!(task.await.unwrap().is_err());
             // Input from an earlier session.
             let (mut app, _notes, _task) = helper();
-            let old = begin(&mut app, key(2).public()).await.unwrap();
+            let old = begin(&mut app, key(2).public()).await.unwrap().challenge;
             let replayed = Sealer::new(key(2), key(1).public(), old).seal(click(true));
             let (mut app, notes, task) = helper();
             begin(&mut app, key(2).public()).await.unwrap();

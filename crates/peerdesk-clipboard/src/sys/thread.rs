@@ -211,6 +211,9 @@ struct State {
     looks_left: Cell<u32>,
     /// Set once pictures are to be reported.
     pictures: Cell<Option<PictureLimits>>,
+    /// The change looked at last was reported, but a picture in it could not be
+    /// read yet: only that is still to be looked at.
+    picture_due: Cell<bool>,
 }
 
 enum PutBack {
@@ -293,6 +296,7 @@ fn run(events: Arc<dyn Events>, shared: Arc<Shared>, ready: mpsc::Sender<Result<
         last_sequence: Cell::new(unsafe { GetClipboardSequenceNumber() }),
         looks_left: Cell::new(0),
         pictures: Cell::new(None),
+        picture_due: Cell::new(false),
     });
     STATE.with(|s| *s.borrow_mut() = Some(Rc::clone(&state)));
     let _ = ready.send(Ok(()));
@@ -489,7 +493,11 @@ impl State {
         // SAFETY: plain Win32 call.
         #[allow(unsafe_code)]
         let sequence = unsafe { GetClipboardSequenceNumber() };
+        let picture_due = self.picture_due.take();
         if sequence == self.last_sequence.get() {
+            if picture_due {
+                self.check_picture();
+            }
             return;
         }
         // Nobody copied this here: the peer may well have, and it would get its own
@@ -562,8 +570,13 @@ impl State {
         match picture::read_picture(self.hwnd, limits) {
             picture::Read::Picture(found) => self.events.picture(found),
             picture::Read::TooBig => self.events.picture_too_big(),
-            // Nothing to report, or not readable: the next change will be looked at.
-            picture::Read::Nothing | picture::Read::Busy => {}
+            picture::Read::Nothing => {}
+            // Usual right after a screenshot: every program that watches the
+            // clipboard opens it then, and a big picture takes a while to copy.
+            picture::Read::Busy => {
+                self.picture_due.set(true);
+                self.look_again();
+            }
         }
     }
 
@@ -1314,6 +1327,54 @@ mod tests {
         );
         // The same reading, as the example tool does it.
         assert_eq!(read_now(LIMITS), Some(got[0].clone()));
+    }
+
+    /// Snipping Tool fills the clipboard and other programs (a clipboard manager,
+    /// one that shares it) take their copy at once: it is busy just then.
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    #[allow(unsafe_code)]
+    fn real_clipboard_picture_is_reported_when_the_clipboard_is_held_for_a_while() {
+        let _turn = lock_clipboard();
+        let events = Arc::new(FakeEvents::default());
+        let clip = ClipFiles::start(events.clone()).unwrap();
+        clip.watch_pictures(LIMITS);
+        put_dib24(&sample_pixels(255), false);
+        // SAFETY: opened and closed on this thread.
+        unsafe {
+            assert!(wait_for(|| OpenClipboard(None).is_ok()));
+            thread::sleep(Duration::from_millis(600));
+            CloseClipboard().unwrap();
+        }
+        assert!(wait_for(|| !events.pictures.lock().unwrap().is_empty()));
+        settle();
+        // Once, and what lay there before was replaced once.
+        assert_eq!(events.pictures.lock().unwrap().len(), 1);
+        assert_eq!(events.replaced.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    #[allow(unsafe_code)]
+    fn real_clipboard_set_picture_waits_for_a_busy_clipboard() {
+        let _turn = lock_clipboard();
+        let clip = ClipFiles::start(Arc::new(FakeEvents::default())).unwrap();
+        let (held, wait) = std::sync::mpsc::channel();
+        let holder = thread::spawn(move || {
+            // SAFETY: opened and closed on this thread.
+            unsafe {
+                assert!(wait_for(|| OpenClipboard(None).is_ok()));
+                held.send(()).unwrap();
+                thread::sleep(Duration::from_millis(600));
+                CloseClipboard().unwrap();
+            }
+        });
+        wait.recv().unwrap();
+        let pixels = sample_pixels(255);
+        clip.set_picture(sample_png(&pixels), pixels.clone())
+            .unwrap();
+        holder.join().unwrap();
+        assert!(read_now(LIMITS).is_some());
     }
 
     #[test]

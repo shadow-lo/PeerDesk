@@ -509,6 +509,7 @@ body.bar-window { background: transparent; display: flex; flex-direction: column
   background: color-mix(in srgb, var(--red) 55%, var(--faint)); transform: rotate(-40deg);
 }
 .pb:disabled { opacity: .3; }
+.pb:disabled:hover { background: transparent; color: var(--muted); }
 .host-bar .pb.off .ic { color: var(--faint); }
 .pb.red:hover { background: color-mix(in srgb, var(--red) 18%, transparent); color: var(--red-ink); }
 /* Ending the connection: the one button that must be found at once. */
@@ -603,6 +604,21 @@ dialog .dlg-icon { margin-bottom: 14px; }
 dialog p { margin-top: 6px; line-height: 1.5; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 22px; }
 .file-names { max-height: 160px; overflow: auto; padding-left: 18px; font-size: 12.5px; color: var(--muted); }
+
+.invite-row { width: 100%; margin-top: 6px; }
+/* Dark on white in every theme: that is what cameras expect. */
+.invite-qr { width: 208px; margin: 18px auto 0; padding: 12px; border-radius: 14px; background: #fff; }
+.invite-qr svg { display: block; width: 100%; height: auto; }
+.invite-link {
+  display: block; margin-top: 14px; padding: 9px 11px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--card); color: var(--muted); font-size: 11.5px; overflow-wrap: anywhere; user-select: all;
+}
+
+.link-peer {
+  display: grid; gap: 4px; margin-top: 16px; padding: 12px 14px; border-radius: 12px;
+  background: var(--card); border: 1px solid var(--border);
+}
+.link-peer code { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
 
 dialog.req { width: min(500px, 94vw); }
 .req-head { display: flex; align-items: center; gap: 14px; }

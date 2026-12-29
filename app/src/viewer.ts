@@ -7,6 +7,8 @@ type InputEvent =
   | { MouseButton: { button: MouseButtonName; down: boolean } }
   | { Wheel: { dx: number; dy: number } }
   | "ReleaseAll";
+/** `Quality` in core.rs. */
+export type Quality = "auto" | "text" | "smooth" | "saver";
 export type Fit = "fit" | "stretch" | "original";
 type MouseButtonName = "Left" | "Right" | "Middle" | "Back" | "Forward";
 
@@ -52,6 +54,12 @@ function systemShortcut(e: KeyboardEvent) {
 
 const MODIFIERS = new Set(["ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight", "AltLeft", "AltRight"]);
 
+/** Keys whose `key` is also their `code`: on-screen keyboards leave the code out. */
+const NAMED_KEYS = new Set([
+  ...["Enter", "Backspace", "Tab", "Escape", "Delete", "Home", "End", "PageUp", "PageDown"],
+  ...["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"],
+]);
+
 export class Viewer {
   private decoder: VideoDecoder | null = null;
   private ctx: CanvasRenderingContext2D;
@@ -81,10 +89,20 @@ export class Viewer {
   private attached = false;
   /** The app takes the Windows key and other system shortcuts from this computer now. */
   private grabbed = false;
-  /** The user wants system shortcuts on the other side right now (setting and full screen). */
-  private shortcutsOut = true;
+  /** The user wants system shortcuts on the other side (setting and full screen) ... */
+  private shortcutsWanted = true;
+  /**
+   * ... while they are on that screen: from the first click into the picture
+   * until they turn to something else on this computer. The window opens in
+   * front by itself, and a Win+Shift+S meant for this computer went over.
+   */
+  private entered = false;
+  /** The mouse is in this window. */
+  private inside = false;
   /** Ctrl, Shift and Alt presses held back while shortcuts stay here, in order (see keydown). */
   private pendingMods: string[] = [];
+  /** The first half of a character whose second one is still to come (see typeText). */
+  private halfChar = "";
   private fit: Fit = "fit";
   private shape: CursorShape = "Arrow";
   private busy = false;
@@ -118,10 +136,20 @@ export class Viewer {
 
   /** Whether the Windows key and other system shortcuts go to the other side; off keeps them here. */
   set systemKeys(out: boolean) {
+    this.changeShortcuts(() => (this.shortcutsWanted = out));
+  }
+
+  /** System shortcuts go to the other side right now. */
+  private get shortcutsOut() {
+    return this.shortcutsWanted && this.entered && this.inside;
+  }
+
+  private changeShortcuts(change: () => void) {
+    const before = this.shortcutsOut;
+    change();
     // From now on Windows' keys go over: the Ctrl, Shift or Alt already down
     // must be down over there before them.
-    if (out) this.flushMods();
-    this.shortcutsOut = out;
+    if (!before && this.shortcutsOut) this.flushMods();
     this.syncGrab();
   }
   onFirstFrame: () => void = () => {};
@@ -135,7 +163,7 @@ export class Viewer {
   }
 
   /** Start (or switch to) watching `monitor` (1-based). */
-  async start(monitor: number) {
+  async start(monitor: number, quality: Quality) {
     this.gotFrame = false;
     this.resetDecoder();
     const channel = new Channel<ArrayBuffer>();
@@ -146,7 +174,7 @@ export class Viewer {
     this.received = false;
     clearInterval(this.watchdog);
     this.watchdog = window.setInterval(() => this.checkPicture(), NO_PICTURE_MS);
-    await invoke("start_view", { monitor, channel });
+    await invoke("start_view", { monitor, quality, channel });
     if (!this.statsTimer) {
       this.statsTimer = window.setInterval(() => {
         this.fps = this.frames;
@@ -336,6 +364,7 @@ export class Viewer {
 
   attachInput() {
     this.detachInput();
+    this.entered = false;
     this.shape = "Arrow";
     this.busy = false;
     this.syncCursor();
@@ -376,6 +405,7 @@ export class Viewer {
     });
     on(c, "mousedown", (e) => {
       c.focus();
+      this.changeShortcuts(() => (this.entered = this.inside = true));
       if (!this.control) return;
       e.preventDefault();
       const button = BUTTONS[e.button];
@@ -412,6 +442,20 @@ export class Viewer {
       if (!this.control || !this.capturesKeys()) return;
       // F11 stays local: toggles full screen.
       if (e.code === "F11") return;
+      // On-screen keyboards, the emoji panel and the like type characters, not
+      // keys: there is no code to send, only the text, here or in the keypress
+      // that follows.
+      if (!e.code) {
+        if (NAMED_KEYS.has(e.key)) {
+          e.preventDefault();
+          this.flushMods();
+          for (const down of [true, false]) this.send(() => invoke("send_key", { code: e.key, down }));
+        } else if ([...e.key].length === 1) {
+          e.preventDefault();
+          this.typeText(e.key);
+        }
+        return;
+      }
       if (!this.shortcutsOut) {
         // Shortcuts kept on this computer: Windows acts on them, and nothing
         // goes out, not even the Ctrl, Shift or Alt pressed for them.
@@ -439,6 +483,11 @@ export class Viewer {
       this.held.add(e.code);
       this.send(() => invoke("send_key", { code: e.code, down: true }));
     });
+    on(window, "keypress", (e) => {
+      if (e.code || !e.charCode || !this.control || !this.capturesKeys()) return;
+      e.preventDefault();
+      this.typeText(String.fromCharCode(e.charCode));
+    });
     on(window, "keyup", (e) => {
       if (this.control && this.pendingMods.includes(e.code)) {
         // Pressed and released with nothing else (Alt for the menu, Alt+Shift
@@ -455,8 +504,13 @@ export class Viewer {
     });
     on(window, "blur", () => {
       this.releaseAll();
-      this.syncGrab();
+      this.changeShortcuts(() => (this.entered = false));
     });
+    // On another monitor, or beside the window: whoever is there is not on
+    // that screen, even though this window still has the keyboard. Back in
+    // it, no new click is needed.
+    on(document.documentElement, "mouseleave", () => this.changeShortcuts(() => (this.inside = false)));
+    on(document.documentElement, "mouseenter", () => this.changeShortcuts(() => (this.inside = true)));
     // Focus moving into a text field or a dialog gives the keys back; wait
     // until it has landed (focusout comes before the next focusin).
     const later = () => setTimeout(() => this.syncGrab(), 0);
@@ -488,6 +542,18 @@ export class Viewer {
     const a = document.activeElement;
     if (document.querySelector("dialog[open]")) return false;
     return !(a instanceof HTMLInputElement || a instanceof HTMLSelectElement || a instanceof HTMLTextAreaElement);
+  }
+
+  /** Text from a keyboard without keys; an emoji may come in two halves. */
+  private typeText(text: string) {
+    text = this.halfChar + text;
+    this.halfChar = "";
+    if (/[\uD800-\uDBFF]$/.test(text)) {
+      this.halfChar = text;
+      return;
+    }
+    this.flushMods();
+    this.send(() => invoke("send_text", { text }));
   }
 
   /** Send the held-back Ctrl, Shift and Alt presses, in order, ahead of what goes with them. */

@@ -244,6 +244,14 @@ pub enum ControlMessage {
     SealInput(Option<[u8; 32]>),
     /// [`Self::Input`], signed by the viewer's device.
     SealedInput(SealedInput),
+    /// Host → viewer: you may send [`InputEvent::Char`]. `sealed`: signed
+    /// too; without it the administrator helper here is an older one that does
+    /// not know characters, and they come as plain [`Self::Input`] even while
+    /// the rest is signed. Only sent to a viewer that knows it (see
+    /// [`knows_text_input`]).
+    TextInput {
+        sealed: bool,
+    },
 }
 
 /// An input event signed with the key of the viewer's device, so that the
@@ -326,13 +334,14 @@ pub fn knows_cursor(version: &str) -> bool {
 /// number that only grows. 1: the messages for copied files
 /// ([`ControlMessage::ClipboardFiles`] and the three after it). 2: empty
 /// folders among them. 3: [`ControlMessage::SealInput`] and
-/// [`ControlMessage::SealedInput`].
+/// [`ControlMessage::SealedInput`]. 4: [`ControlMessage::TextInput`] and
+/// [`InputEvent::Char`].
 ///
 /// A release number cannot say this (as it does for [`can_reverse`]): a
 /// build made before the release still carries the number of the last one,
 /// which does not know them, and a release that came out meanwhile would
 /// carry the number written here.
-pub const FEATURES: u32 = 3;
+pub const FEATURES: u32 = 4;
 
 /// The version a hello carries: the release, with [`FEATURES`] as a fourth
 /// number. Older versions read the first three only.
@@ -371,6 +380,13 @@ pub fn knows_empty_folders(version: &str) -> bool {
 /// [`ControlMessage::SealInput`] and [`ControlMessage::SealedInput`]?
 pub fn knows_sealed_input(version: &str) -> bool {
     features(version) >= 3
+}
+
+/// Does the peer that sent `version` in its hello know
+/// [`ControlMessage::TextInput`] and [`InputEvent::Char`]? An older one would
+/// end the session over them.
+pub fn knows_text_input(version: &str) -> bool {
+    features(version) >= 4
 }
 
 fn at_least(version: &str, wanted: (u32, u32, u32)) -> bool {
@@ -544,6 +560,7 @@ impl ControlMessage {
             | Self::InputBlocked(_)
             | Self::ReverseRequest
             | Self::SealInput(_)
+            | Self::TextInput { .. }
             | Self::WakeInfo { .. } => SentBy::Host,
             Self::Ping { .. }
             | Self::Pong { .. }
@@ -706,6 +723,9 @@ mod tests {
                 down: true,
             }),
             ControlMessage::Input(InputEvent::MouseMove { x: 0.25, y: 1.0 }),
+            ControlMessage::Input(InputEvent::Char('ğ')),
+            ControlMessage::Input(InputEvent::Char('😀')),
+            ControlMessage::TextInput { sealed: true },
             ControlMessage::Cursor(CursorShape::ResizeNesw),
             ControlMessage::InputBlocked(Some(BlockedBy::Elevated)),
             ControlMessage::InputBlocked(None),
@@ -749,6 +769,7 @@ mod tests {
             ControlMessage::HostBusy(true),
             ControlMessage::Cursor(CursorShape::Hand),
             ControlMessage::InputBlocked(None),
+            ControlMessage::TextInput { sealed: true },
             ControlMessage::ScreenStopped { reason: "x".into() },
             ControlMessage::HostStats(HostStats {
                 cpu_percent: 1.0,
@@ -809,6 +830,8 @@ mod tests {
         assert_eq!(features(&hello), FEATURES);
         assert!(knows_file_clipboard(&hello) && knows_empty_folders(&hello));
         assert!(knows_file_clipboard("0.9.3.1") && !knows_empty_folders("0.9.3.1"));
+        assert!(knows_text_input(&hello));
+        assert!(knows_sealed_input("0.9.5.3") && !knows_text_input("0.9.5.3"));
         // Older versions go by the first three numbers, as before.
         assert!(can_reverse(&hello) && knows_cursor(&hello));
         // A release number alone says nothing, however high.
@@ -852,6 +875,14 @@ mod tests {
             signature: [[0; 32]; 2],
         });
         assert_eq!(sealed.encode().unwrap()[0], last_old + 8);
+        let text = ControlMessage::TextInput { sealed: false };
+        assert_eq!(text.encode().unwrap()[0], last_old + 9);
+        // The same for input events.
+        let number = |event| ControlMessage::Input(event).encode().unwrap()[1];
+        assert_eq!(
+            number(InputEvent::Char('a')),
+            number(InputEvent::ReleaseAll) + 1
+        );
     }
 
     #[test]
@@ -1162,4 +1193,8 @@ pub enum InputEvent {
     },
     /// Release every key and button the viewer is holding (focus lost, disconnect).
     ReleaseAll,
+    /// A character to type, whatever the host's keyboard layout: phone and
+    /// on-screen keyboards give text, not keys. A line break is Enter, a tab
+    /// the Tab key. Only for a host that said so ([`ControlMessage::TextInput`]).
+    Char(char),
 }

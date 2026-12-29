@@ -134,6 +134,8 @@ mod tests {
             InputEvent::MouseMove { x: 0.25, y: 0.75 },
             click(true),
             click(false),
+            InputEvent::Char('ş'),
+            InputEvent::Char('😀'),
             InputEvent::ReleaseAll,
         ] {
             assert_eq!(opener.open(&sealer.seal(event)), Some(event));

@@ -5,6 +5,15 @@ it speaks English; CHANGELOG.md has the Turkish ones. Keep both files in step:
 same versions, same items (a test checks the count), one sentence per item,
 starting with `- `.
 
+## 0.9.6
+
+- Screenshots taken with Win + Shift + S and copied pictures now reach the other side even if another program is using the clipboard at that moment.
+- With "Always send to the other side", Windows shortcuts start going over with your first click on the other screen; when the mouse leaves that window or you turn to another one, they stay on this computer.
+- While you view the other screen, the sound button on the top bar turns the sound off and on; if the other side has turned sound off, the button is faded and cannot be pressed.
+- Choose the picture quality on the top bar: Automatic, Sharp text, Smooth or Less data.
+- Invite link and QR code: share your ID as one link; for whoever opens it, PeerDesk asks whether to connect to you, and your approval rules stay the same (the other side needs 0.9.6).
+- What you type with keyboards that give characters instead of keys, such as the touch keyboard and the emoji panel, now reaches the other side too (both sides need 0.9.6).
+
 ## 0.9.5
 
 - Full access is much safer now: only clicks and keys signed by a device you allowed reach administrator windows, and no other program on your computer can step in between (both sides need 0.9.5).

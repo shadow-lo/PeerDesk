@@ -27,6 +27,15 @@
           <span class="id-copy"><i data-icon="copy" data-size="15"></i></span>
         </button>
 
+        <button class="quick-row link-row invite-row" id="open-invite">
+          <div class="q-icon blue"><i data-icon="qr" data-size="16"></i></div>
+          <div class="q-text">
+            <strong data-i18n="invite.title"></strong>
+            <span data-i18n="invite.hint"></span>
+          </div>
+          <i data-icon="chevron" data-size="16"></i>
+        </button>
+
         <div class="side-section"><span data-i18n="privacy.title"></span></div>
         <div class="quick">
           <div class="quick-row">
@@ -415,6 +424,30 @@
       <p class="muted" data-i18n="e2e.idText"></p>
       <div class="actions">
         <button class="primary" id="e2e-ok" data-i18n="common.ok"></button>
+      </div>
+    </dialog>
+
+    <dialog id="invite-dlg">
+      <h2 data-i18n="invite.title"></h2>
+      <p class="muted" data-i18n="invite.text"></p>
+      <div class="invite-qr" id="invite-qr" role="img" data-i18n-title="invite.qr"></div>
+      <code class="invite-link" id="invite-link"></code>
+      <p class="muted small" data-i18n="invite.needs"></p>
+      <div class="actions">
+        <button class="ghost" id="invite-close" data-i18n="common.close"></button>
+        <button class="primary" id="invite-copy"><i data-icon="copy" data-size="16"></i><span data-i18n="invite.copy"></span></button>
+      </div>
+    </dialog>
+
+    <!-- Opened from an invite link -->
+    <dialog id="link-dlg">
+      <div class="dlg-icon tint-blue"><i data-icon="monitor"></i></div>
+      <h2 data-i18n="invite.opened"></h2>
+      <p class="muted" data-i18n="invite.ask"></p>
+      <div class="link-peer"><strong id="link-name"></strong><code id="link-id"></code></div>
+      <div class="actions">
+        <button class="ghost" id="link-cancel" data-i18n="common.cancel"></button>
+        <button class="primary" id="link-connect"><span data-i18n="home.connect"></span><i data-icon="arrow" data-size="16"></i></button>
       </div>
     </dialog>
 

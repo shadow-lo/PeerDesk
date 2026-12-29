@@ -58,13 +58,15 @@ fn png_format() -> u32 {
 pub(crate) fn read_picture(owner: HWND, limits: PictureLimits) -> Read {
     // Programs like Excel put a picture of the cells beside the text; the text is
     // what the user means.
-    if available(u32::from(CF_UNICODETEXT.0)) || available(u32::from(CF_TEXT.0)) {
-        return Read::Nothing;
-    }
+    let has_text = available(u32::from(CF_UNICODETEXT.0)) || available(u32::from(CF_TEXT.0));
     let png_format = png_format();
     let has_png = available(png_format);
     let has_bitmap = available(u32::from(CF_BITMAP.0));
     if !has_png && !has_bitmap {
+        return Read::Nothing;
+    }
+    if has_text {
+        tracing::info!("the copied picture has text beside it: only the text is shared");
         return Read::Nothing;
     }
     if !watch::open_with_retries(owner) {
@@ -91,7 +93,7 @@ fn read_open_clipboard(
             Read::Nothing => {}
             // Loosely packed by its program, perhaps: our own packing of the
             // bitmap may still fit.
-            Read::TooBig if has_bitmap => {}
+            Read::TooBig | Read::Busy if has_bitmap => {}
             other => return other,
         }
     }
@@ -106,8 +108,9 @@ fn read_png(format: u32, limits: PictureLimits) -> Read {
     // SAFETY: the clipboard is open, so the handle stays valid until it closes; the memory is
     // only read while locked and within the size Windows reports.
     unsafe {
+        // Promised, but its program did not make it in time.
         let Ok(handle) = GetClipboardData(format) else {
-            return Read::Nothing;
+            return Read::Busy;
         };
         let handle = HGLOBAL(handle.0);
         let size = GlobalSize(handle);
@@ -134,7 +137,7 @@ fn read_bitmap(limits: PictureLimits) -> Read {
     // limits, and is exactly the size `GetDIBits` is told.
     unsafe {
         let Ok(handle) = GetClipboardData(u32::from(CF_BITMAP.0)) else {
-            return Read::Nothing;
+            return Read::Busy;
         };
         let bitmap = HBITMAP(handle.0);
         let mut info = BITMAP::default();
@@ -256,7 +259,7 @@ pub(crate) fn write_picture(owner: HWND, png: &[u8], pixels: &Pixels) -> Result<
             return Err(e);
         }
     };
-    if !watch::open_with_retries(owner) {
+    if !watch::open_patiently(owner) {
         // SAFETY: never handed to the system.
         unsafe {
             let _ = GlobalFree(Some(png_block));

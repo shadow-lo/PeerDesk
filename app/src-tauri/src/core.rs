@@ -22,7 +22,7 @@ use peerdesk_proto::BlockedBy;
 use peerdesk_proto::{
     ControlMessage, EncoderPreference, FileEntry, FileOffer, InputEvent, Permissions, RejectReason,
     ScreenRequest, SealedInput, can_reverse, clean_chat, knows_cursor, knows_empty_folders,
-    knows_file_clipboard, knows_sealed_input, stop_reason,
+    knows_file_clipboard, knows_sealed_input, knows_text_input, stop_reason,
 };
 use peerdesk_stream::{
     audio::AudioReceiver,
@@ -330,6 +330,8 @@ pub struct Core {
     pub settings: Mutex<Settings>,
     /// No settings existed at start-up: a fresh install.
     pub first_run: bool,
+    /// Opened from an invite link the page has not asked for yet.
+    link: Mutex<Option<Invited>>,
     node: RwLock<Option<Arc<Node>>>,
     /// One network start at a time (a port and a speed limit saved one right
     /// after the other, say): two at once would race for a fixed port, and the
@@ -499,7 +501,17 @@ pub struct Active {
     /// The peer knows how to sign its input: its version says so (sharing
     /// side), or it asked for that itself (viewer).
     knows_sealed: AtomicBool,
+    /// The peer knows `InputEvent::Char`: its version says so (sharing side),
+    /// or it said that it takes them (viewer).
+    knows_text: AtomicBool,
     // Viewer side.
+    /// The other side takes characters signed, too: its administrator helper
+    /// knows them.
+    seals_text: AtomicBool,
+    /// The other side's sound plays here (`Settings::audio`).
+    sound: Arc<AtomicBool>,
+    /// The picture now shown was asked for with sound.
+    sound_asked: AtomicBool,
     /// Signs our input while the other side's administrator helper wants
     /// that. Held while sending, so that events arrive in the signed order.
     sealer: tokio::sync::Mutex<Option<Sealer>>,
@@ -589,6 +601,7 @@ impl Core {
             app,
             settings: Mutex::new(settings),
             first_run,
+            link: Mutex::new(None),
             node: RwLock::new(None),
             starting: tokio::sync::Mutex::new(()),
             net_error: Mutex::new(None),
@@ -1317,6 +1330,7 @@ impl Core {
         let knows_files = session.peer_version().is_some_and(knows_file_clipboard);
         let knows_folders = session.peer_version().is_some_and(knows_empty_folders);
         let knows_sealed = session.peer_version().is_some_and(knows_sealed_input);
+        let knows_text = session.peer_version().is_some_and(knows_text_input);
         let (downloads, limited) = {
             let s = self.settings.lock().unwrap();
             (s.downloads(), s.only_monitor().is_some())
@@ -1334,6 +1348,7 @@ impl Core {
         active.files_clip = AtomicBool::new(knows_files);
         active.folders_clip = AtomicBool::new(knows_folders);
         active.knows_sealed = AtomicBool::new(knows_sealed);
+        active.knows_text = AtomicBool::new(knows_text);
         active.unattended = unattended;
         #[cfg(windows)]
         if unattended && role == Role::Host {
@@ -1374,6 +1389,13 @@ impl Core {
         }
         if knows_sealed && let Err(e) = session.send(&ControlMessage::SealInput(None)).await {
             tracing::debug!("signed input greeting: {e:#}");
+        }
+        if knows_text
+            && let Err(e) = session
+                .send(&ControlMessage::TextInput { sealed: false })
+                .await
+        {
+            tracing::debug!("text input greeting: {e:#}");
         }
         self.sync_wake();
         self.start_admin_helper(&active);
@@ -1593,6 +1615,7 @@ impl Core {
         new.files_clip = AtomicBool::new(old.files_clip.load(Ordering::Relaxed));
         new.folders_clip = AtomicBool::new(old.folders_clip.load(Ordering::Relaxed));
         new.knows_sealed = AtomicBool::new(old.knows_sealed.load(Ordering::Relaxed));
+        new.knows_text = AtomicBool::new(old.knows_text.load(Ordering::Relaxed));
         new.chat = Mutex::new(std::mem::take(&mut *old.chat.lock().unwrap()));
         new.clipboard = Mutex::new(std::mem::take(&mut *old.clipboard.lock().unwrap()));
         let new = Arc::new(new);
@@ -1933,7 +1956,7 @@ impl Core {
             }
             let active = active.clone();
             tauri::async_runtime::spawn(async move {
-                let (pipe, challenge) = match crate::admin::connect(device).await {
+                let (pipe, hello) = match crate::admin::connect(device).await {
                     Ok(line) => line,
                     Err(e) => return tracing::warn!("administrator helper: {e:#}"),
                 };
@@ -1947,7 +1970,12 @@ impl Core {
                     ended
                 };
                 tracing::info!("administrator helper connected");
-                let ask = ControlMessage::SealInput(Some(challenge));
+                // First: what is signed from here on goes to the helper.
+                if hello.knows_text && active.knows_text.load(Ordering::Relaxed) {
+                    let text = ControlMessage::TextInput { sealed: true };
+                    let _ = active.session.send(&text).await;
+                }
+                let ask = ControlMessage::SealInput(Some(hello.challenge));
                 let _ = active.session.send(&ask).await;
                 let _ = ended.await;
                 // Not when we ended it.
@@ -2429,6 +2457,19 @@ impl Core {
     }
 
     /// Bring the main window back (e.g. a question needs answering there).
+    /// An invite link was opened (invite.rs): the home page asks whether to
+    /// connect, and that is all.
+    pub fn open_link(&self, link: &str) {
+        let id = crate::invite::id(link);
+        *self.link.lock().unwrap() = Some(Invited { id });
+        // To a page that is there already; a new one asks by itself.
+        self.emit("link-opened", ());
+    }
+
+    pub fn take_link(&self) -> Option<Invited> {
+        self.link.lock().unwrap().take()
+    }
+
     pub fn show_main(&self) {
         if let Some(w) = self.app.get_webview_window("main") {
             let _ = w.unminimize();
@@ -2704,6 +2745,10 @@ impl Core {
                 *a.sealer.lock().await = challenge
                     .map(|c| Sealer::new(a.node.secret_key().clone(), a.session.peer(), c));
             }
+            ControlMessage::TextInput { sealed } => {
+                a.seals_text.store(sealed, Ordering::Relaxed);
+                a.knows_text.store(true, Ordering::Relaxed);
+            }
             ControlMessage::HostBusy(busy) if a.role == Role::Viewer => {
                 a.view.lock().unwrap().busy = busy;
                 self.emit("host-busy", busy);
@@ -2829,6 +2874,7 @@ impl Core {
     pub async fn start_view(
         &self,
         monitor: u32,
+        quality: Quality,
         channel: Channel<InvokeResponseBody>,
     ) -> Result<()> {
         let a = self.active()?;
@@ -2848,7 +2894,7 @@ impl Core {
                 // WebCodecs decodes High profile.
                 high_profile: true,
                 audio: settings.audio,
-                ..ScreenRequest::default()
+                ..quality.request()
             }))
             .await?;
 
@@ -2869,11 +2915,23 @@ impl Core {
             }
         });
         let mut tasks = vec![video];
+        a.sound.store(settings.audio, Ordering::Relaxed);
+        a.sound_asked.store(settings.audio, Ordering::Relaxed);
         if settings.audio {
-            tasks.push(tauri::async_runtime::spawn(play_audio(a.session.clone())));
+            let playing = play_audio(a.session.clone(), a.sound.clone());
+            tasks.push(tauri::async_runtime::spawn(playing));
         }
         *a.view_tasks.lock().unwrap() = tasks;
         Ok(())
+    }
+
+    /// Viewer: the other side's sound on or off here, at once. `false`: the
+    /// picture was asked for without sound, so it has to be asked for again.
+    pub fn set_sound(&self, on: bool) -> Result<bool> {
+        let a = self.active()?;
+        anyhow::ensure!(a.role == Role::Viewer, "not viewing");
+        a.sound.store(on, Ordering::Relaxed);
+        Ok(!on || a.sound_asked.load(Ordering::Relaxed))
     }
 
     /// Host: change what the viewer may do, effective immediately. Never more
@@ -3000,7 +3058,7 @@ impl Core {
                     if was {
                         a.send_event(InputEvent::ReleaseAll).await?;
                     }
-                    if matches!(ev, InputEvent::Key { .. }) {
+                    if matches!(ev, InputEvent::Key { .. } | InputEvent::Char(_)) {
                         a.hand_keyboard_over();
                     }
                     continue;
@@ -3009,6 +3067,19 @@ impl Core {
             a.send_event(ev).await?;
         }
         Ok(())
+    }
+
+    /// Viewer: type `text` on the other side, whatever the keyboard layout
+    /// there. `false`: its version cannot do that.
+    pub async fn send_text(&self, text: &str) -> Result<bool> {
+        if !self.active()?.knows_text.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        // A Windows line break is one press of Enter.
+        let text = text.replace("\r\n", "\n");
+        self.send_input(text.chars().map(InputEvent::Char).collect())
+            .await?;
+        Ok(true)
     }
 
     /// What an administrator has to allow for the devices with full access,
@@ -4544,6 +4615,10 @@ impl Active {
             #[cfg(windows)]
             helper: Mutex::new(None),
             knows_sealed: AtomicBool::new(false),
+            knows_text: AtomicBool::new(false),
+            seals_text: AtomicBool::new(false),
+            sound: Arc::new(AtomicBool::new(true)),
+            sound_asked: AtomicBool::new(false),
             sealer: tokio::sync::Mutex::new(None),
             sending: AtomicBool::new(false),
             view_window: AtomicIsize::new(0),
@@ -4717,7 +4792,10 @@ impl Active {
     /// Viewer: send one input event, signed if the other side asked for that.
     async fn send_event(&self, ev: InputEvent) -> Result<()> {
         let mut sealer = self.sealer.lock().await;
-        let msg = match sealer.as_mut() {
+        // An older helper over there does not know characters: PeerDesk itself
+        // types those, everywhere but in administrators' windows.
+        let plain = matches!(ev, InputEvent::Char(_)) && !self.seals_text.load(Ordering::Relaxed);
+        let msg = match sealer.as_mut().filter(|_| !plain) {
             Some(sealer) => ControlMessage::SealedInput(sealer.seal(ev)),
             None => ControlMessage::Input(ev),
         };
@@ -4797,8 +4875,50 @@ fn show_without_focus(w: &WebviewWindow) {
     let _ = w.unminimize();
 }
 
-/// Decode the host's audio datagrams and play them.
-async fn play_audio(session: Arc<Session>) {
+/// An invite link that was opened.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Invited {
+    /// `None`: there was no ID in it.
+    id: Option<String>,
+}
+
+/// How the viewer wants the picture, whatever the network allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality {
+    /// Full size and as smooth as it gets; the bitrate follows both.
+    #[default]
+    Auto,
+    /// Sharp text: fewer pictures, with more data in each.
+    Text,
+    /// Smooth movement: smaller pictures, quicker to encode and to send.
+    Smooth,
+    /// For slow or metered connections.
+    Saver,
+}
+
+impl Quality {
+    /// The longer side may be this long: the same for screens standing on end.
+    fn request(self) -> ScreenRequest {
+        let (max_fps, side, bitrate_kbps) = match self {
+            Self::Auto => return ScreenRequest::default(),
+            Self::Text => (30, 0, 50_000),
+            Self::Smooth => (60, 1600, 0),
+            Self::Saver => (15, 1280, 1500),
+        };
+        ScreenRequest {
+            max_fps,
+            max_width: side,
+            max_height: side,
+            bitrate_kbps,
+            ..ScreenRequest::default()
+        }
+    }
+}
+
+/// Decode the host's audio datagrams and play them while `on`. Switched off,
+/// they are still taken in: kept waiting, they would play late afterwards.
+async fn play_audio(session: Arc<Session>, on: Arc<AtomicBool>) {
     let Ok(mut receiver) = AudioReceiver::new() else {
         return;
     };
@@ -4809,7 +4929,7 @@ async fn play_audio(session: Arc<Session>) {
     let mut pcm = Vec::new();
     while let Some(d) = session.recv_datagram().await {
         pcm.clear();
-        if receiver.on_datagram(&d, &mut pcm).is_some() {
+        if receiver.on_datagram(&d, &mut pcm).is_some() && on.load(Ordering::Relaxed) {
             #[cfg(windows)]
             playback.push(&pcm);
         }
@@ -4956,6 +5076,22 @@ fn admit(waiting: &[Waiting], peer: &str, known: bool) -> Admission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_choices_ask_for_different_pictures() {
+        assert_eq!(Quality::Auto.request(), ScreenRequest::default());
+        let of = |q: Quality| {
+            let r = q.request();
+            assert!(r.audio);
+            assert_eq!(r.max_width, r.max_height, "screens on end shrink as much");
+            (r.max_fps, r.max_width, r.bitrate_kbps)
+        };
+        assert_eq!(of(Quality::Text), (30, 0, 50_000));
+        assert_eq!(of(Quality::Smooth), (60, 1600, 0));
+        assert_eq!(of(Quality::Saver), (15, 1280, 1500));
+        let named: Quality = serde_json::from_str("\"saver\"").unwrap();
+        assert_eq!(named, Quality::Saver);
+    }
 
     fn waiting(n: u64, known: bool) -> Vec<Waiting> {
         (0..n)

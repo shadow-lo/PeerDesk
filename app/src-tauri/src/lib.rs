@@ -8,6 +8,7 @@ mod filesclip;
 mod history;
 mod i18n;
 mod imageclip;
+mod invite;
 mod keygrab;
 mod logfile;
 mod settings;
@@ -557,9 +558,25 @@ async fn disconnect(core: State<'_, Arc<Core>>) -> R<()> {
 async fn start_view(
     core: State<'_, Arc<Core>>,
     monitor: u32,
+    quality: core::Quality,
     channel: Channel<InvokeResponseBody>,
 ) -> R<()> {
-    core.start_view(monitor, channel).await.map_err(err)
+    core.start_view(monitor, quality, channel)
+        .await
+        .map_err(err)
+}
+
+/// Viewer: the other side's sound on or off; `false`: it takes a new
+/// `start_view`.
+#[tauri::command]
+fn set_sound(core: State<'_, Arc<Core>>, on: bool) -> R<bool> {
+    core.set_sound(on).map_err(err)
+}
+
+/// The invite link PeerDesk was opened with, once.
+#[tauri::command]
+fn take_link(core: State<'_, Arc<Core>>) -> Option<core::Invited> {
+    core.take_link()
 }
 
 #[tauri::command]
@@ -583,6 +600,13 @@ async fn send_key(core: State<'_, Arc<Core>>, code: String, down: bool) -> R<()>
         return Ok(());
     };
     core.send_input(vec![ev]).await.map_err(err)
+}
+
+/// Viewer: text from a keyboard that gives characters instead of keys.
+/// `false`: the other side's version cannot type it.
+#[tauri::command]
+async fn send_text(core: State<'_, Arc<Core>>, text: String) -> R<bool> {
+    core.send_text(&text).await.map_err(err)
 }
 
 /// Viewer: take the Windows key and other system shortcuts for the other side.
@@ -714,8 +738,12 @@ pub fn run() {
     // APPDATA, LOCALAPPDATA and WEBVIEW2_USER_DATA_FOLDER too, or the copy
     // uses (and overwrites) the real settings and ID.
     if std::env::var_os("PEERDESK_INSTANCE").is_none() {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            app.state::<Arc<Core>>().show_main();
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let core = app.state::<Arc<Core>>();
+            core.show_main();
+            if let Some(link) = invite::from_args(args) {
+                core.open_link(&link);
+            }
         }));
     }
     builder
@@ -725,6 +753,9 @@ pub fn run() {
             let core = Core::new(app.handle().clone());
             logfile::enable(core.settings.lock().unwrap().log_to_file);
             app.manage(core.clone());
+            if let Some(link) = invite::from_args(std::env::args()) {
+                core.open_link(&link);
+            }
             #[cfg(windows)]
             {
                 let core = core.clone();
@@ -828,10 +859,13 @@ pub fn run() {
             send_pointer,
             disconnect,
             start_view,
+            set_sound,
+            take_link,
             request_keyframe,
             set_permissions,
             send_input,
             send_key,
+            send_text,
             set_key_grab,
             show_view,
             view_state,
