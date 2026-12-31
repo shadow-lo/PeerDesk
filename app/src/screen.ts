@@ -374,6 +374,18 @@ window.addEventListener("mousemove", (e) => {
   if (session && !pillTucked && e.clientY < 70) showPill();
 });
 
+// The bar is never wider than the window. With all it can hold at once (a
+// long name, a monitor list, the keys menu, a running recording) it is wider
+// than the smallest window: it then shrinks as a whole, just enough to fit.
+const pill = $("#pill");
+function fitPill() {
+  // Its own width is the same whatever the scale. Not shown, it has none.
+  const scale = (window.innerWidth - 16) / pill.offsetWidth;
+  pill.style.transform = scale < 1 ? `scale(${scale})` : "";
+}
+new ResizeObserver(fitPill).observe(pill);
+window.addEventListener("resize", fitPill);
+
 // Some people want the whole screen: the bar then waits as a small tab at
 // the bottom until they open it again. Remembered for later sessions.
 let pillTucked = localStorage.getItem("pill-tucked") === "1";

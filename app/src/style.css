@@ -493,6 +493,8 @@ body.bar-window { background: transparent; display: flex; flex-direction: column
   display: flex; align-items: center; gap: 3px; padding: 7px; border-radius: 18px;
   background: rgb(var(--overlay) / .95); border: 1px solid var(--border);
   backdrop-filter: blur(14px); box-shadow: 0 6px 18px rgb(0 0 0 / .35);
+  /* Wider than the window, it is made smaller (`fitPill`): its top stays where it is. */
+  transform-origin: top center;
 }
 .pill-peer { display: flex; align-items: center; gap: 8px; padding: 0 8px; height: 36px; cursor: grab; font-size: 13px; }
 .pill-peer * { pointer-events: none; }
