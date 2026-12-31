@@ -35,14 +35,24 @@ pub(crate) enum Read {
 /// Open the clipboard. Other programs (clipboard managers, the one that just
 /// copied) hold it briefly, so ask a few times before giving up. The caller
 /// closes it again when this returns true.
-#[allow(unsafe_code)]
 pub(crate) fn open_with_retries(owner: HWND) -> bool {
-    for attempt in 0..OPEN_TRIES {
+    open_with_tries(owner, OPEN_TRIES)
+}
+
+/// The same for something that has to go on the clipboard now: nobody comes
+/// back to it later, so it may take two seconds.
+pub(crate) fn open_patiently(owner: HWND) -> bool {
+    open_with_tries(owner, 100)
+}
+
+#[allow(unsafe_code)]
+fn open_with_tries(owner: HWND, tries: u32) -> bool {
+    for attempt in 0..tries {
         // SAFETY: plain Win32 call; closed by the caller when it worked.
         if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
             return true;
         }
-        if attempt + 1 < OPEN_TRIES {
+        if attempt + 1 < tries {
             thread::sleep(OPEN_PAUSE);
         }
     }

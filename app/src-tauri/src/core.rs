@@ -15,14 +15,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use peerdesk_net::wake::{self, WakeStore};
 use peerdesk_net::{
     IncomingSession, Node, NodeId, NodeOptions, PathKind, PortInUse, Rejected, RelayChoice,
-    SecretKey, Session, identity,
+    SecretKey, Session, identity, sealed::Sealer,
 };
 #[cfg(windows)]
 use peerdesk_proto::BlockedBy;
 use peerdesk_proto::{
     ControlMessage, EncoderPreference, FileEntry, FileOffer, InputEvent, Permissions, RejectReason,
-    ScreenRequest, can_reverse, clean_chat, knows_cursor, knows_empty_folders,
-    knows_file_clipboard, knows_recording, stop_reason,
+    ScreenRequest, SealedInput, can_reverse, clean_chat, knows_cursor, knows_empty_folders,
+    knows_file_clipboard, knows_recording, knows_sealed_input, knows_text_input, stop_reason,
 };
 use peerdesk_stream::{
     audio::AudioReceiver,
@@ -331,6 +331,8 @@ pub struct Core {
     pub settings: Mutex<Settings>,
     /// No settings existed at start-up: a fresh install.
     pub first_run: bool,
+    /// Opened from an invite link the page has not asked for yet.
+    link: Mutex<Option<Invited>>,
     node: RwLock<Option<Arc<Node>>>,
     /// One network start at a time (a port and a speed limit saved one right
     /// after the other, say): two at once would race for a fixed port, and the
@@ -496,7 +498,27 @@ pub struct Active {
     full_access: AtomicBool,
     /// This session no longer wants the administrator helper (`admin.rs`).
     helper_done: Mutex<bool>,
+    /// The way to that helper, while it runs. Signed input goes there.
+    /// Locked after `input`, never the other way round.
+    #[cfg(windows)]
+    helper: Mutex<Option<crate::admin::Link>>,
+    /// The peer knows how to sign its input: its version says so (sharing
+    /// side), or it asked for that itself (viewer).
+    knows_sealed: AtomicBool,
+    /// The peer knows `InputEvent::Char`: its version says so (sharing side),
+    /// or it said that it takes them (viewer).
+    knows_text: AtomicBool,
     // Viewer side.
+    /// The other side takes characters signed, too: its administrator helper
+    /// knows them.
+    seals_text: AtomicBool,
+    /// The other side's sound plays here (`Settings::audio`).
+    sound: Arc<AtomicBool>,
+    /// The picture now shown was asked for with sound.
+    sound_asked: AtomicBool,
+    /// Signs our input while the other side's administrator helper wants
+    /// that. Held while sending, so that events arrive in the signed order.
+    sealer: tokio::sync::Mutex<Option<Sealer>>,
     /// The last input went to the other side; see [`Core::send_input`].
     sending: AtomicBool,
     /// Viewer: handle of the viewer window; 0 until it is there.
@@ -593,6 +615,7 @@ impl Core {
             app,
             settings: Mutex::new(settings),
             first_run,
+            link: Mutex::new(None),
             node: RwLock::new(None),
             starting: tokio::sync::Mutex::new(()),
             net_error: Mutex::new(None),
@@ -1321,6 +1344,8 @@ impl Core {
         let knows_files = session.peer_version().is_some_and(knows_file_clipboard);
         let knows_folders = session.peer_version().is_some_and(knows_empty_folders);
         let knows_recording = session.peer_version().is_some_and(knows_recording);
+        let knows_sealed = session.peer_version().is_some_and(knows_sealed_input);
+        let knows_text = session.peer_version().is_some_and(knows_text_input);
         let (downloads, limited) = {
             let s = self.settings.lock().unwrap();
             (s.downloads(), s.only_monitor().is_some())
@@ -1338,6 +1363,8 @@ impl Core {
         active.files_clip = AtomicBool::new(knows_files);
         active.folders_clip = AtomicBool::new(knows_folders);
         active.knows_recording = AtomicBool::new(knows_recording);
+        active.knows_sealed = AtomicBool::new(knows_sealed);
+        active.knows_text = AtomicBool::new(knows_text);
         active.unattended = unattended;
         #[cfg(windows)]
         if unattended && role == Role::Host {
@@ -1376,8 +1403,19 @@ impl Core {
                 tracing::debug!("file clipboard greeting: {e:#}");
             }
         }
+        if knows_sealed && let Err(e) = session.send(&ControlMessage::SealInput(None)).await {
+            tracing::debug!("signed input greeting: {e:#}");
+        }
+        if knows_text
+            && let Err(e) = session
+                .send(&ControlMessage::TextInput { sealed: false })
+                .await
+        {
+            tracing::debug!("text input greeting: {e:#}");
+        }
         self.send_protection(&active).await;
         self.sync_wake();
+        self.start_admin_helper(&active);
 
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
@@ -1422,7 +1460,6 @@ impl Core {
             active.full_access.store(full, Ordering::Relaxed);
             if full {
                 tracing::info!("the viewer has full access");
-                self.start_admin_helper(active);
             }
             // The other side must not see (or be able to aim at) our windows,
             // unless it has full access.
@@ -1548,6 +1585,9 @@ impl Core {
             // takes this from nobody else.
             self.send_protection(&new).await;
             self.sync_wake();
+            if let Ok(now) = self.active() {
+                self.start_admin_helper(&now);
+            }
         }
         Ok(())
     }
@@ -1595,6 +1635,8 @@ impl Core {
         new.files_clip = AtomicBool::new(old.files_clip.load(Ordering::Relaxed));
         new.folders_clip = AtomicBool::new(old.folders_clip.load(Ordering::Relaxed));
         new.knows_recording = AtomicBool::new(old.knows_recording.load(Ordering::Relaxed));
+        new.knows_sealed = AtomicBool::new(old.knows_sealed.load(Ordering::Relaxed));
+        new.knows_text = AtomicBool::new(old.knows_text.load(Ordering::Relaxed));
         new.chat = Mutex::new(std::mem::take(&mut *old.chat.lock().unwrap()));
         new.clipboard = Mutex::new(std::mem::take(&mut *old.clipboard.lock().unwrap()));
         let new = Arc::new(new);
@@ -1920,20 +1962,51 @@ impl Core {
     fn start_admin_helper(&self, active: &Arc<Active>) {
         #[cfg(windows)]
         {
-            if peerdesk_input::runs_as_admin() || !crate::admin::installed() {
+            if active.role != Role::Host
+                || !active.full_access.load(Ordering::Relaxed)
+                || peerdesk_input::runs_as_admin()
+            {
+                return;
+            }
+            let device = active.session.peer();
+            if !crate::admin::allows(active.node.id(), device) {
+                tracing::info!("no administrator helper for this device");
+                return;
+            }
+            if !active.knows_sealed.load(Ordering::Relaxed) {
+                tracing::info!(
+                    "the viewer's version cannot sign its input: no administrator helper"
+                );
                 return;
             }
             let active = active.clone();
             tauri::async_runtime::spawn(async move {
-                match crate::admin::connect().await {
-                    Ok(pipe) => {
-                        let done = active.helper_done.lock().unwrap();
-                        if !*done {
-                            peerdesk_input::set_relay(Some(crate::admin::serve(pipe)));
-                            tracing::info!("administrator helper connected");
-                        }
+                let (pipe, hello) = match crate::admin::connect(device).await {
+                    Ok(line) => line,
+                    Err(e) => return tracing::warn!("administrator helper: {e:#}"),
+                };
+                let ended = {
+                    let done = active.helper_done.lock().unwrap();
+                    if *done {
+                        return;
                     }
-                    Err(e) => tracing::warn!("administrator helper: {e:#}"),
+                    let (link, ended) = crate::admin::serve(pipe);
+                    *active.helper.lock().unwrap() = Some(link);
+                    ended
+                };
+                tracing::info!("administrator helper connected");
+                // First: what is signed from here on goes to the helper.
+                if hello.knows_text && active.knows_text.load(Ordering::Relaxed) {
+                    let text = ControlMessage::TextInput { sealed: true };
+                    let _ = active.session.send(&text).await;
+                }
+                let ask = ControlMessage::SealInput(Some(hello.challenge));
+                let _ = active.session.send(&ask).await;
+                let _ = ended.await;
+                // Not when we ended it.
+                if active.helper.lock().unwrap().take().is_some() {
+                    tracing::warn!("the administrator helper ended; input goes the ordinary way");
+                    let _ = active.session.send(&ControlMessage::SealInput(None)).await;
                 }
             });
         }
@@ -2305,7 +2378,10 @@ impl Core {
                     let full = active.full_access.load(Ordering::Relaxed);
                     if let Some(by) = blocked.changed(|| {
                         control
-                            .then(|| peerdesk_input::input_blocked(full))
+                            .then(|| {
+                                let helped = active.helper.lock().unwrap().is_some();
+                                peerdesk_input::input_blocked(full, helped)
+                            })
                             .flatten()
                     }) {
                         let _ = active.session.send(&ControlMessage::InputBlocked(by)).await;
@@ -2335,14 +2411,24 @@ impl Core {
         let _ = (self, active);
     }
 
+    /// The person here has the mouse: the viewer's moves are not applied, so
+    /// show them as its pointer instead.
+    fn show_waiting_pointer(&self, a: &Active, ev: InputEvent) {
+        if let InputEvent::MouseMove { x, y } = ev
+            && a.role == Role::Host
+            && local_priority()
+        {
+            self.show_pointer(a, x, y, true);
+        }
+    }
+
     /// Host: start sharing the screen the way the viewer asked for, but never
     /// another monitor than the one chosen in Settings.
     async fn start_screen(&self, a: &Active, req: ScreenRequest) -> Result<()> {
         let s = &a.session;
         *a.request.lock().unwrap() = Some(req);
         a.screen.lock().unwrap().take();
-        #[cfg(windows)]
-        a.input.lock().unwrap().take();
+        a.let_go();
         let only = || self.settings.lock().unwrap().only_monitor();
         let res = if a.granted().view {
             ScreenHost::start(
@@ -2418,6 +2504,19 @@ impl Core {
     }
 
     /// Bring the main window back (e.g. a question needs answering there).
+    /// An invite link was opened (invite.rs): the home page asks whether to
+    /// connect, and that is all.
+    pub fn open_link(&self, link: &str) {
+        let id = crate::invite::id(link);
+        *self.link.lock().unwrap() = Some(Invited { id });
+        // To a page that is there already; a new one asks by itself.
+        self.emit("link-opened", ());
+    }
+
+    pub fn take_link(&self) -> Option<Invited> {
+        self.link.lock().unwrap().take()
+    }
+
     pub fn show_main(&self) {
         if let Some(w) = self.app.get_webview_window("main") {
             let _ = w.unminimize();
@@ -2475,15 +2574,12 @@ impl Core {
                 }
             }
             ControlMessage::Input(ev) => {
-                // The person here has the mouse: the viewer's moves are not
-                // applied, so show them as its pointer instead.
-                if let InputEvent::MouseMove { x, y } = ev
-                    && a.role == Role::Host
-                    && local_priority()
-                {
-                    self.show_pointer(a, x, y, true);
-                }
+                self.show_waiting_pointer(a, ev);
                 a.apply_input(ev);
+            }
+            ControlMessage::SealedInput(sealed) => {
+                self.show_waiting_pointer(a, sealed.event);
+                a.apply_sealed(sealed);
             }
             // Viewer side.
             ControlMessage::ScreenStarted(info) => self.emit("screen-info", info),
@@ -2691,6 +2787,15 @@ impl Core {
                 }
             }
             ControlMessage::WakeInfo { macs } => self.on_wake_info(a, &macs),
+            ControlMessage::SealInput(challenge) => {
+                a.knows_sealed.store(true, Ordering::Relaxed);
+                *a.sealer.lock().await = challenge
+                    .map(|c| Sealer::new(a.node.secret_key().clone(), a.session.peer(), c));
+            }
+            ControlMessage::TextInput { sealed } => {
+                a.seals_text.store(sealed, Ordering::Relaxed);
+                a.knows_text.store(true, Ordering::Relaxed);
+            }
             ControlMessage::RecordingRequest { id } => self.recording_asked(a, id).await?,
             ControlMessage::RecordingStopped { id } => self.recording_over(a, id),
             ControlMessage::RecordingAnswer { id, allowed } => {
@@ -2842,6 +2947,7 @@ impl Core {
     pub async fn start_view(
         &self,
         monitor: u32,
+        quality: Quality,
         channel: Channel<InvokeResponseBody>,
     ) -> Result<()> {
         let a = self.active()?;
@@ -2861,7 +2967,7 @@ impl Core {
                 // WebCodecs decodes High profile.
                 high_profile: true,
                 audio: settings.audio,
-                ..ScreenRequest::default()
+                ..quality.request()
             }))
             .await?;
 
@@ -2892,11 +2998,22 @@ impl Core {
             }
         });
         let mut tasks = vec![video];
+        a.sound.store(settings.audio, Ordering::Relaxed);
+        a.sound_asked.store(settings.audio, Ordering::Relaxed);
         if settings.audio {
             tasks.push(tauri::async_runtime::spawn(play_audio(a.clone())));
         }
         *a.view_tasks.lock().unwrap() = tasks;
         Ok(())
+    }
+
+    /// Viewer: the other side's sound on or off here, at once. `false`: the
+    /// picture was asked for without sound, so it has to be asked for again.
+    pub fn set_sound(&self, on: bool) -> Result<bool> {
+        let a = self.active()?;
+        anyhow::ensure!(a.role == Role::Viewer, "not viewing");
+        a.sound.store(on, Ordering::Relaxed);
+        Ok(!on || a.sound_asked.load(Ordering::Relaxed))
     }
 
     /// Host: change what the viewer may do, effective immediately. Never more
@@ -2929,9 +3046,7 @@ impl Core {
         // Switching files off stops what is running too, not just new ones.
         self.cancel_forbidden_files(&a, p).await;
         if !p.control {
-            // Dropping the injector releases every key and button still held.
-            #[cfg(windows)]
-            a.input.lock().unwrap().take();
+            a.let_go();
         } else {
             // The viewer now moves the real cursor.
             self.show_pointer(&a, 0.0, 0.0, false);
@@ -3552,11 +3667,11 @@ impl Core {
                 let _ = tx.send(ev);
             })?);
             tracing::info!("system keys: to the other side");
-            let session = a.session.clone();
+            let a = a.clone();
             tauri::async_runtime::spawn(async move {
                 // Ends with the helper (its reader thread owns the sender).
                 while let Some(ev) = rx.recv().await {
-                    if session.send(&ControlMessage::Input(ev)).await.is_err() {
+                    if a.send_event(ev).await.is_err() {
                         break;
                     }
                 }
@@ -3586,19 +3701,48 @@ impl Core {
                 let was = a.sending.swap(ours, Ordering::Relaxed);
                 if !ours {
                     if was {
-                        a.session
-                            .send(&ControlMessage::Input(InputEvent::ReleaseAll))
-                            .await?;
+                        a.send_event(InputEvent::ReleaseAll).await?;
                     }
-                    if matches!(ev, InputEvent::Key { .. }) {
+                    if matches!(ev, InputEvent::Key { .. } | InputEvent::Char(_)) {
                         a.hand_keyboard_over();
                     }
                     continue;
                 }
             }
-            a.session.send(&ControlMessage::Input(ev)).await?;
+            a.send_event(ev).await?;
         }
         Ok(())
+    }
+
+    /// Viewer: type `text` on the other side, whatever the keyboard layout
+    /// there. `false`: its version cannot do that.
+    pub async fn send_text(&self, text: &str) -> Result<bool> {
+        if !self.active()?.knows_text.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        // A Windows line break is one press of Enter.
+        let text = text.replace("\r\n", "\n");
+        self.send_input(text.chars().map(InputEvent::Char).collect())
+            .await?;
+        Ok(true)
+    }
+
+    /// What an administrator has to allow for the devices with full access,
+    /// and for `also` if given.
+    pub fn admin_grant(&self, also: Option<&str>) -> Result<crate::admin::Grant> {
+        let host = identity::load_or_create(&identity::default_key_path())?.public();
+        let s = self.settings.lock().unwrap();
+        let devices = s
+            .devices
+            .iter()
+            .filter(|d| d.full_access || also == Some(d.id.as_str()))
+            .map(|d| (d.id.clone(), s.display_name(&d.id)))
+            .collect();
+        Ok(crate::admin::Grant {
+            host: host.to_string(),
+            devices,
+            language: s.language.clone(),
+        })
     }
 
     /// The main window, for Windows' question about administrator rights.
@@ -5113,6 +5257,14 @@ impl Active {
             wallpaper: Mutex::new(false),
             full_access: AtomicBool::new(false),
             helper_done: Mutex::new(false),
+            #[cfg(windows)]
+            helper: Mutex::new(None),
+            knows_sealed: AtomicBool::new(false),
+            knows_text: AtomicBool::new(false),
+            seals_text: AtomicBool::new(false),
+            sound: Arc::new(AtomicBool::new(true)),
+            sound_asked: AtomicBool::new(false),
+            sealer: tokio::sync::Mutex::new(None),
             sending: AtomicBool::new(false),
             view_window: AtomicIsize::new(0),
             left_view: AtomicBool::new(false),
@@ -5253,12 +5405,59 @@ impl Active {
     #[cfg(not(windows))]
     fn apply_input(&self, _ev: InputEvent) {}
 
+    /// Host: input the viewer signed goes to the administrator helper, which
+    /// checks it. Without one it is input like any other: the connection says
+    /// who it is from.
+    fn apply_sealed(&self, sealed: SealedInput) {
+        #[cfg(windows)]
+        if self.role == Role::Host {
+            // From here on the helper presses the keys, so ours are let go.
+            let mut own = self.input.lock().unwrap();
+            let mut helper = self.helper.lock().unwrap();
+            if let Some(link) = helper.as_mut() {
+                own.take();
+                let monitor = self.monitor.load(Ordering::Relaxed);
+                // As in apply_input: asked under the lock.
+                link.share((self.granted().control && monitor != NO_MONITOR).then_some(monitor));
+                if link.pass(sealed.clone()) {
+                    return;
+                }
+            }
+        }
+        self.apply_input(sealed.event);
+    }
+
+    /// Host: release every key and button the viewer still holds here.
+    fn let_go(&self) {
+        #[cfg(windows)]
+        {
+            // Dropping the injector does it.
+            self.input.lock().unwrap().take();
+            if let Some(link) = self.helper.lock().unwrap().as_mut() {
+                link.share(None);
+            }
+        }
+    }
+
+    /// Viewer: send one input event, signed if the other side asked for that.
+    async fn send_event(&self, ev: InputEvent) -> Result<()> {
+        let mut sealer = self.sealer.lock().await;
+        // An older helper over there does not know characters: PeerDesk itself
+        // types those, everywhere but in administrators' windows.
+        let plain = matches!(ev, InputEvent::Char(_)) && !self.seals_text.load(Ordering::Relaxed);
+        let msg = match sealer.as_mut().filter(|_| !plain) {
+            Some(sealer) => ControlMessage::SealedInput(sealer.seal(ev)),
+            None => ControlMessage::Input(ev),
+        };
+        self.session.send(&msg).await
+    }
+
     /// Input goes the ordinary way again; the helper ends.
     fn stop_admin_helper(&self) {
         let mut done = self.helper_done.lock().unwrap();
         *done = true;
         #[cfg(windows)]
-        peerdesk_input::set_relay(None);
+        self.helper.lock().unwrap().take();
     }
 
     fn shutdown(&self) {
@@ -5348,7 +5547,50 @@ fn show_without_focus(w: &WebviewWindow) {
     let _ = w.unminimize();
 }
 
-/// Decode the host's audio datagrams and play them.
+/// An invite link that was opened.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Invited {
+    /// `None`: there was no ID in it.
+    id: Option<String>,
+}
+
+/// How the viewer wants the picture, whatever the network allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality {
+    /// Full size and as smooth as it gets; the bitrate follows both.
+    #[default]
+    Auto,
+    /// Sharp text: fewer pictures, with more data in each.
+    Text,
+    /// Smooth movement: smaller pictures, quicker to encode and to send.
+    Smooth,
+    /// For slow or metered connections.
+    Saver,
+}
+
+impl Quality {
+    /// The longer side may be this long: the same for screens standing on end.
+    fn request(self) -> ScreenRequest {
+        let (max_fps, side, bitrate_kbps) = match self {
+            Self::Auto => return ScreenRequest::default(),
+            Self::Text => (30, 0, 50_000),
+            Self::Smooth => (60, 1600, 0),
+            Self::Saver => (15, 1280, 1500),
+        };
+        ScreenRequest {
+            max_fps,
+            max_width: side,
+            max_height: side,
+            bitrate_kbps,
+            ..ScreenRequest::default()
+        }
+    }
+}
+
+/// Decode the host's audio datagrams, and play them while the sound is on
+/// here (`Active::sound`). Switched off, they are still taken in: kept waiting,
+/// they would play late afterwards. A recording gets what is heard.
 async fn play_audio(a: Arc<Active>) {
     let Ok(mut receiver) = AudioReceiver::new() else {
         return;
@@ -5361,7 +5603,9 @@ async fn play_audio(a: Arc<Active>) {
     let mut pcm = Vec::new();
     while let Some(d) = a.session.recv_datagram().await {
         pcm.clear();
-        if let Some(h) = receiver.on_datagram(&d, &mut pcm) {
+        if let Some(h) = receiver.on_datagram(&d, &mut pcm)
+            && a.sound.load(Ordering::Relaxed)
+        {
             #[cfg(windows)]
             if let Some(p) = &playback {
                 p.push(&pcm);
@@ -5513,6 +5757,22 @@ fn admit(waiting: &[Waiting], peer: &str, known: bool) -> Admission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_choices_ask_for_different_pictures() {
+        assert_eq!(Quality::Auto.request(), ScreenRequest::default());
+        let of = |q: Quality| {
+            let r = q.request();
+            assert!(r.audio);
+            assert_eq!(r.max_width, r.max_height, "screens on end shrink as much");
+            (r.max_fps, r.max_width, r.bitrate_kbps)
+        };
+        assert_eq!(of(Quality::Text), (30, 0, 50_000));
+        assert_eq!(of(Quality::Smooth), (60, 1600, 0));
+        assert_eq!(of(Quality::Saver), (15, 1280, 1500));
+        let named: Quality = serde_json::from_str("\"saver\"").unwrap();
+        assert_eq!(named, Quality::Saver);
+    }
 
     fn waiting(n: u64, known: bool) -> Vec<Waiting> {
         (0..n)

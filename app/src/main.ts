@@ -15,6 +15,7 @@ import {
 import { initLang, isLang, LANGS, locale, pickLang, setLang, t, tSaved, type Key } from "./i18n";
 import { initHistory, renderHistoryRow } from "./history";
 import { hydrateIcons, icon } from "./icons";
+import { idFrom, inviteLink, qrSvg } from "./invite";
 import { checkForUpdate, checkNow, showWhatsNew } from "./update";
 import { getTheme, initTheme, setTheme, type Theme } from "./theme";
 import { renderTransferList, type Transfer, transferName } from "./transfers";
@@ -205,6 +206,62 @@ $("#version-notice-update").onclick = () => {
   $("#s-check-update").scrollIntoView({ block: "center" });
   $("#s-check-update").click();
 };
+// ----- the administrator helper of full access (admin.rs) -----
+
+/** Does it fit the settings? "left": still there although full access is off;
+ * "renew": it has to be allowed again. */
+let adminHelper: "ok" | "left" | "renew" = "ok";
+let adminNoticeClosed = false;
+
+async function checkAdminHelper() {
+  try {
+    const now = await invoke<typeof adminHelper>("admin_helper_state");
+    if (now !== adminHelper) adminNoticeClosed = false;
+    adminHelper = now;
+  } catch (e) {
+    console.warn("administrator helper:", e);
+  }
+  renderAdminHelper();
+}
+
+function renderAdminHelper() {
+  const ok = adminHelper === "ok";
+  $("#admin-notice").hidden = ok || adminNoticeClosed;
+  $("#s-full-fix").hidden = ok;
+  if (ok) return;
+  const [text, fix]: [Key, Key] =
+    adminHelper === "left" ? ["full.left", "full.remove"] : ["full.renew", "full.allowAgain"];
+  for (const e of document.querySelectorAll('[data-admin="text"]')) e.textContent = t(text);
+  for (const e of document.querySelectorAll('[data-admin="fix"]')) e.textContent = t(fix);
+}
+
+$("#admin-notice-close").onclick = () => {
+  adminNoticeClosed = true;
+  renderAdminHelper();
+};
+for (const b of document.querySelectorAll<HTMLButtonElement>('[data-admin="fix"]')) {
+  b.onclick = async () => {
+    b.disabled = true;
+    await setFullAccess(adminHelper === "renew");
+    b.disabled = false;
+  };
+}
+
+/** Switch full access on or off; Windows may ask the person here first. */
+async function setFullAccess(on: boolean) {
+  try {
+    const answer = await invoke<"on" | "limited" | "declined" | "connected" | "off" | "left">("set_full_access", { on });
+    if (answer !== "declined" && answer !== "connected") settings.full_access = on;
+    if (answer === "limited") toast(t("set.fullAccessLimited"), 8000);
+    if (answer === "declined" && !settings.full_access) toast(t("set.fullAccessDeclined"), 6000);
+    if (answer === "connected" || (answer === "left" && session)) toast(t("set.closeConnectionFirst"));
+    if (answer === "left") adminNoticeClosed = false;
+  } catch (e) {
+    toast(String(e));
+  }
+  await checkAdminHelper();
+}
+
 listen("version-mismatch", () => showNotice("conn.incompatibleIncoming"));
 
 // ----- state -----
@@ -418,6 +475,22 @@ const e2eDlg = $<HTMLDialogElement>("#e2e-dlg");
 $("#chip-e2e").onclick = () => e2eDlg.showModal();
 $("#e2e-ok").onclick = () => e2eDlg.close();
 
+const inviteDlg = $<HTMLDialogElement>("#invite-dlg");
+$("#open-invite").onclick = () => {
+  if (!node) return toast(t("net.starting"));
+  closeSide();
+  const link = inviteLink(node.id);
+  $("#invite-link").textContent = link;
+  $("#invite-qr").innerHTML = qrSvg(link);
+  inviteDlg.showModal();
+};
+$("#invite-close").onclick = () => inviteDlg.close();
+$("#invite-copy").onclick = async () => {
+  await navigator.clipboard.writeText($("#invite-link").textContent ?? "");
+  inviteDlg.close();
+  toast(t("invite.copied"), 1800);
+};
+
 /** IP chip: straight to the setting behind it. */
 $("#chip-mode").onclick = () => {
   openSettings("security");
@@ -572,7 +645,7 @@ function editDevice(d?: Device) {
   $("#d-remote").textContent = d?.remote_name
     ? t("dev.ownName", { name: d.remote_name })
     : "";
-  input("#d-id").value = d?.id ?? input("#peer-id").value.trim();
+  input("#d-id").value = d?.id ?? idFrom(input("#peer-id").value);
   input("#d-id").disabled = !!d;
   $("#d-error").hidden = true;
   fillUnattended(d?.unattended ?? null);
@@ -585,7 +658,7 @@ function editDevice(d?: Device) {
   if (canWake)
     void invoke<string>("wake_address", { id: d.id }).then((a) => (input("#d-wake-address").value = address = a));
   $("#d-save").onclick = async () => {
-    const id = input("#d-id").value.trim();
+    const id = idFrom(input("#d-id").value);
     if (!id) return;
     const newAddress = input("#d-wake-address").value.trim();
     if (canWake && newAddress !== address) {
@@ -623,7 +696,12 @@ function editDevice(d?: Device) {
       }
       const full = input("#d-full").checked;
       if (full !== !!d?.full_access) {
-        settings.devices = await invoke<Device[]>("set_device_full_access", { id, on: full });
+        try {
+          settings.devices = await invoke<Device[]>("set_device_full_access", { id, on: full });
+        } catch (e) {
+          toast(e === "declined" ? t("full.deviceDeclined") : e === "connected" ? t("set.closeConnectionFirst") : String(e), 6000);
+        }
+        void checkAdminHelper();
       }
       renderDevices();
       dlg.close();
@@ -722,7 +800,7 @@ function connectTo(id: string) {
 }
 
 async function connect(peer: string) {
-  peer = peer.trim();
+  peer = idFrom(peer);
   const errEl = $("#connect-error");
   errEl.hidden = true;
   $("#connect-wake").hidden = true;
@@ -772,6 +850,38 @@ async function connect(peer: string) {
 }
 
 $("#connect").onclick = () => connect(input("#peer-id").value);
+// A pasted invite link: only its ID stays in the box.
+input("#peer-id").oninput = () => {
+  const id = idFrom(input("#peer-id").value);
+  if (id !== input("#peer-id").value.trim()) input("#peer-id").value = id;
+};
+
+const linkDlg = $<HTMLDialogElement>("#link-dlg");
+/** Opened from an invite link: any page can hold one, so the person here is asked first. */
+async function openLink() {
+  const link = await invoke<{ id: string | null } | null>("take_link");
+  if (!link) return;
+  if (!link.id) return toast(t("invite.bad"));
+  if (session) return toast(t("conn.alreadyOpen"));
+  if (connecting) return toast(t("home.waiting"));
+  const { id } = link;
+  if (id === node?.id) return toast(t("conn.ownId"));
+  // The whole ID: a short one can be made to look like another.
+  $("#link-id").textContent = id;
+  const known = deviceOf(id) ? nameOf(id) : "";
+  $("#link-name").textContent = known;
+  $("#link-name").hidden = !known;
+  $("#link-connect").onclick = () => {
+    linkDlg.close();
+    // Pressed again, "connect" would cancel what began meanwhile.
+    if (!connecting) connectTo(id);
+  };
+  // On "Cancel" at first: an Enter meant for the browser must not connect.
+  if (!linkDlg.open) linkDlg.showModal();
+  $("#link-cancel").focus();
+}
+$("#link-cancel").onclick = () => linkDlg.close();
+listen("link-opened", () => void openLink());
 input("#peer-id").onkeydown = (e) => {
   if (e.key === "Enter") $("#connect").click();
 };
@@ -779,8 +889,8 @@ input("#peer-id").onkeydown = (e) => {
 // ----- settings -----
 
 // Chosen on the toolbar over the other side's screen.
-listen<string>("system-keys", ({ payload }) => {
-  settings.system_keys = payload;
+listen<Partial<Settings>>("toolbar-choice", ({ payload }) => {
+  Object.assign(settings, payload);
   if (settingsDlg.open) fillSettings();
 });
 
@@ -804,12 +914,16 @@ async function saveSettings(change: Partial<Settings>) {
 }
 
 const settingsDlg = $<HTMLDialogElement>("#settings-dlg");
+// The tabs share this one scrolling box.
+const settingsBody = settingsDlg.querySelector<HTMLElement>(".set-body")!;
 
 function showTab(tab: string) {
   for (const t of settingsDlg.querySelectorAll<HTMLElement>(".set-tab")) {
     t.classList.toggle("active", t.dataset.tab === tab);
   }
   for (const p of settingsDlg.querySelectorAll<HTMLElement>(".set-pane")) p.hidden = p.dataset.pane !== tab;
+  // Each tab starts at its top, not where the one before it was left.
+  settingsBody.scrollTop = 0;
 }
 for (const t of settingsDlg.querySelectorAll<HTMLElement>(".set-tab")) t.onclick = () => showTab(t.dataset.tab!);
 
@@ -824,6 +938,8 @@ function openSettings(tab = "device") {
     renderCheck();
   }
   settingsDlg.showModal();
+  // Again, now that it is shown: a closed window keeps where it was scrolled to.
+  settingsBody.scrollTop = 0;
 }
 $("#open-settings").onclick = () => openSettings();
 $("#s-close").onclick = () => settingsDlg.close();
@@ -849,6 +965,7 @@ function fillSettings() {
   input("#s-wake").checked = settings.allow_wake;
   void renderWakeProblem();
   input("#s-full").checked = settings.full_access;
+  void checkAdminHelper();
   input("#s-tray").checked = settings.close_to_tray;
   input("#s-auto-update").checked = settings.auto_update;
   renderUnattendedList();
@@ -895,6 +1012,7 @@ function applyLang() {
   $("#version").textContent = t("set.version", { v: app.version, p: app.protocol_version });
   renderHome();
   renderNotice();
+  renderAdminHelper();
   renderNode();
   renderPrivacy();
   renderDevices();
@@ -941,17 +1059,10 @@ input("#s-full").onchange = async () => {
   const on = box.checked;
   // Stays as it was until the answer is in (Windows may ask as well).
   box.checked = !on;
-  if (on && !(await confirmAction(t("set.fullAccess"), t("set.fullAccessConfirm"), t("common.continue")))) return;
+  const ask = `${t("set.fullAccessConfirm")} ${t("set.fullAccessRisk")}`;
+  if (on && !(await confirmAction(t("set.fullAccess"), ask, t("common.continue")))) return;
   box.disabled = true;
-  try {
-    const answer = await invoke<"on" | "limited" | "declined" | "connected" | "off">("set_full_access", { on });
-    settings.full_access = answer === "on" || answer === "limited";
-    if (answer === "limited") toast(t("set.fullAccessLimited"), 8000);
-    if (answer === "declined") toast(t("set.fullAccessDeclined"), 6000);
-    if (answer === "connected") toast(t("set.closeConnectionFirst"));
-  } catch (e) {
-    toast(String(e));
-  }
+  await setFullAccess(on);
   box.checked = settings.full_access;
   box.disabled = false;
 };
@@ -1756,6 +1867,8 @@ async function init() {
   // After the page was reloaded: what the background found meanwhile.
   updateReady = await invoke<string | null>("update_ready");
   renderUpdateReady();
+  void checkAdminHelper();
+  void openLink();
   await welcome();
   // Otherwise autoupdate.rs looks in the background.
   if (!(settings.auto_update && app.self_update)) void checkForUpdate(() => session !== null);

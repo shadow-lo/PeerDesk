@@ -6,6 +6,23 @@ başlasın. İngilizce arayüz ve GitHub sürüm sayfaları İngilizce notları
 CHANGELOG.en.md'den alır; iki dosyayı birlikte güncelle (aynı sürümler, aynı
 sayıda madde; bir test bunu denetler).
 
+## 0.9.6
+
+- Win + Shift + S ile alınan ekran alıntıları ve kopyalanan resimler, o sırada başka bir program panoyu kullanıyor olsa da karşı tarafa geçiyor.
+- "Hep karşıya gönder" seçiliyken Windows kısayolları karşı ekrana ilk tıkladığında karşıya gitmeye başlıyor; fare o pencereden çıkınca ya da başka bir pencereye geçince bu bilgisayarda kalıyor.
+- Karşı ekranı izlerken üst çubuktaki ses düğmesiyle sesi kapatıp açabilirsin; karşı taraf sesi kapattıysa düğme soluk durur ve basılamaz.
+- Görüntü kalitesini üst çubuktan seçebilirsin: Otomatik, Net yazı, Akıcı ya da Az veri.
+- Davet linki ve QR kodu: ID'ni tek linkle paylaş; linki açan kişide PeerDesk açılıp sana bağlanmak isteyip istemediğini sorar, onay kuralların değişmez (karşı tarafta 0.9.6 gerekir).
+- Dokunmatik klavye ve emoji paneli gibi tuş yerine karakter veren klavyelerle yazılanlar da karşı tarafa geçiyor (iki tarafta da 0.9.6 gerekir).
+
+## 0.9.5
+
+- Tam erişim artık çok daha güvenli: yönetici pencerelerine yalnızca izin verdiğin cihazın imzaladığı tıklama ve tuşlar gider, bilgisayarındaki başka bir program araya giremez (iki tarafta da 0.9.5 gerekir).
+- Tam erişim açıksa güncellemeden sonra bir kez yeniden izin vermen gerekir: ana sayfadaki "Yeniden izin ver" düğmesine bas; eski yardımcı program da böylece kaldırılır.
+- Tam erişimin riski Ayarlar'da açıkça yazıyor; kapattığın hâlde yardımcı programı bilgisayarda kaldıysa PeerDesk bunu söylüyor ve tek düğmeyle kaldırıyor.
+- Başka bir program artık yardımcının yerini alıp tam erişimin başlamasını engelleyemez.
+- Ayarlar: başka bir sekmeye geçince ya da ayarlar yeniden açılınca sayfa en baştan başlıyor.
+
 ## 0.9.4
 
 - Dosya ve klasörleri bir bilgisayarda kopyalayıp ya da kesip diğerinde yapıştırabilirsin: masaüstüne, klasörlere ve tarayıcı gibi uygulamalara, iki yönde; "Kopyala / yapıştır" izni yeter (iki tarafta da 0.9.4 gerekir).

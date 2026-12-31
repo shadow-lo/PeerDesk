@@ -236,6 +236,22 @@ pub enum ControlMessage {
     WakeInfo {
         macs: Vec<[u8; 6]>,
     },
+    /// Host → viewer: sign your input from now on, over this challenge of the
+    /// administrator helper ([`Self::SealedInput`]). `None`: send it the
+    /// ordinary way; also the first thing a host sends, to say that it knows
+    /// these two messages. Only sent to a viewer that knows them too (see
+    /// [`knows_sealed_input`]).
+    SealInput(Option<[u8; 32]>),
+    /// [`Self::Input`], signed by the viewer's device.
+    SealedInput(SealedInput),
+    /// Host → viewer: you may send [`InputEvent::Char`]. `sealed`: signed
+    /// too; without it the administrator helper here is an older one that does
+    /// not know characters, and they come as plain [`Self::Input`] even while
+    /// the rest is signed. Only sent to a viewer that knows it (see
+    /// [`knows_text_input`]).
+    TextInput {
+        sealed: bool,
+    },
     /// Viewer → host: may I record your screen? Nothing is recorded until a yes.
     RecordingRequest {
         /// Numbers the viewer's requests, so a late answer is not taken for
@@ -270,6 +286,18 @@ pub enum ControlMessage {
     /// Host → viewer: whether the window showing my screen must stay black in
     /// other programs' captures. It must until told otherwise.
     ProtectView(bool),
+}
+
+/// An input event signed with the key of the viewer's device, so that the
+/// administrator helper can tell who it is from. How: `sealed` in
+/// `peerdesk-net`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SealedInput {
+    /// Counts the events since the challenge, from 0, without gaps.
+    pub seq: u64,
+    pub event: InputEvent,
+    /// Ed25519, in two halves.
+    pub signature: [[u8; 32]; 2],
 }
 
 /// First thing on a side stream (a bidirectional stream opened after the
@@ -339,14 +367,17 @@ pub fn knows_cursor(version: &str) -> bool {
 /// What this build knows beyond the messages every protocol 9 peer knows: a
 /// number that only grows. 1: the messages for copied files
 /// ([`ControlMessage::ClipboardFiles`] and the three after it). 2: empty
-/// folders among them. 3: the messages for recordings and screenshots
-/// ([`ControlMessage::RecordingRequest`] to [`ControlMessage::ProtectView`]).
+/// folders among them. 3: [`ControlMessage::SealInput`] and
+/// [`ControlMessage::SealedInput`]. 4: [`ControlMessage::TextInput`] and
+/// [`InputEvent::Char`]. 5: the messages for recordings and
+/// screenshots ([`ControlMessage::RecordingRequest`] to
+/// [`ControlMessage::ProtectView`]).
 ///
 /// A release number cannot say this (as it does for [`can_reverse`]): a
 /// build made before the release still carries the number of the last one,
 /// which does not know them, and a release that came out meanwhile would
 /// carry the number written here.
-pub const FEATURES: u32 = 3;
+pub const FEATURES: u32 = 5;
 
 /// The version a hello carries: the release, with [`FEATURES`] as a fourth
 /// number. Older versions read the first three only.
@@ -382,12 +413,25 @@ pub fn knows_empty_folders(version: &str) -> bool {
 }
 
 /// Does the peer that sent `version` in its hello know
+/// [`ControlMessage::SealInput`] and [`ControlMessage::SealedInput`]?
+pub fn knows_sealed_input(version: &str) -> bool {
+    features(version) >= 3
+}
+
+/// Does the peer that sent `version` in its hello know
+/// [`ControlMessage::TextInput`] and [`InputEvent::Char`]? An older one would
+/// end the session over them.
+pub fn knows_text_input(version: &str) -> bool {
+    features(version) >= 4
+}
+
+/// Does the peer that sent `version` in its hello know
 /// [`ControlMessage::RecordingRequest`] and the six messages after it? An
 /// older one passes them over without a word, so a question would never be
 /// answered. The sharing side says so with the [`ControlMessage::ProtectView`]
 /// it greets the viewer with; the viewer asks for nothing before it got one.
 pub fn knows_recording(version: &str) -> bool {
-    features(version) >= 3
+    features(version) >= 5
 }
 
 fn at_least(version: &str, wanted: (u32, u32, u32)) -> bool {
@@ -549,6 +593,7 @@ impl ControlMessage {
             | Self::RequestKeyframe
             | Self::FrameAck { .. }
             | Self::Input(_)
+            | Self::SealedInput(_)
             | Self::ViewerPointer { .. }
             | Self::ReverseAnswer(_)
             | Self::RecordingRequest { .. }
@@ -563,6 +608,8 @@ impl ControlMessage {
             | Self::Cursor(_)
             | Self::InputBlocked(_)
             | Self::ReverseRequest
+            | Self::SealInput(_)
+            | Self::TextInput { .. }
             | Self::WakeInfo { .. }
             | Self::RecordingAnswer { .. }
             | Self::ScreenshotAnswer { .. }
@@ -728,6 +775,9 @@ mod tests {
                 down: true,
             }),
             ControlMessage::Input(InputEvent::MouseMove { x: 0.25, y: 1.0 }),
+            ControlMessage::Input(InputEvent::Char('ğ')),
+            ControlMessage::Input(InputEvent::Char('😀')),
+            ControlMessage::TextInput { sealed: true },
             ControlMessage::Cursor(CursorShape::ResizeNesw),
             ControlMessage::InputBlocked(Some(BlockedBy::Elevated)),
             ControlMessage::InputBlocked(None),
@@ -771,6 +821,7 @@ mod tests {
             ControlMessage::HostBusy(true),
             ControlMessage::Cursor(CursorShape::Hand),
             ControlMessage::InputBlocked(None),
+            ControlMessage::TextInput { sealed: true },
             ControlMessage::ScreenStopped { reason: "x".into() },
             ControlMessage::HostStats(HostStats {
                 cpu_percent: 1.0,
@@ -831,9 +882,11 @@ mod tests {
         assert_eq!(features(&hello), FEATURES);
         assert!(knows_file_clipboard(&hello) && knows_empty_folders(&hello));
         assert!(knows_file_clipboard("0.9.3.1") && !knows_empty_folders("0.9.3.1"));
+        assert!(knows_text_input(&hello));
+        assert!(knows_sealed_input("0.9.5.3") && !knows_text_input("0.9.5.3"));
         assert!(knows_recording(&hello));
-        // 0.9.4 says 2: it passes over a question about a recording.
-        assert!(knows_empty_folders("0.9.4.2") && !knows_recording("0.9.4.2"));
+        // 0.9.6 says 4: it passes over a question about a recording.
+        assert!(knows_text_input("0.9.6.4") && !knows_recording("0.9.6.4"));
         // Older versions go by the first three numbers, as before.
         assert!(can_reverse(&hello) && knows_cursor(&hello));
         // A release number alone says nothing, however high.
@@ -867,13 +920,29 @@ mod tests {
             len: 0,
         };
         assert_eq!(image.encode().unwrap()[0], last_old + 5);
-        // Where 0.9.4 has it: nothing may ever come before it.
         let wake = ControlMessage::WakeInfo { macs: Vec::new() };
         assert_eq!(wake.encode().unwrap()[0], last_old + 6);
+        let seal = ControlMessage::SealInput(None);
+        assert_eq!(seal.encode().unwrap()[0], last_old + 7);
+        let sealed = ControlMessage::SealedInput(SealedInput {
+            seq: 0,
+            event: InputEvent::ReleaseAll,
+            signature: [[0; 32]; 2],
+        });
+        assert_eq!(sealed.encode().unwrap()[0], last_old + 8);
+        let text = ControlMessage::TextInput { sealed: false };
+        assert_eq!(text.encode().unwrap()[0], last_old + 9);
+        // Where 0.9.6 ends: nothing may ever come before these.
         let ask = ControlMessage::RecordingRequest { id: 0 };
-        assert_eq!(ask.encode().unwrap()[0], last_old + 7);
+        assert_eq!(ask.encode().unwrap()[0], last_old + 10);
         let protect = ControlMessage::ProtectView(true);
-        assert_eq!(protect.encode().unwrap()[0], last_old + 13);
+        assert_eq!(protect.encode().unwrap()[0], last_old + 16);
+        // The same for input events.
+        let number = |event| ControlMessage::Input(event).encode().unwrap()[1];
+        assert_eq!(
+            number(InputEvent::Char('a')),
+            number(InputEvent::ReleaseAll) + 1
+        );
     }
 
     #[test]
@@ -1184,4 +1253,8 @@ pub enum InputEvent {
     },
     /// Release every key and button the viewer is holding (focus lost, disconnect).
     ReleaseAll,
+    /// A character to type, whatever the host's keyboard layout: phone and
+    /// on-screen keyboards give text, not keys. A line break is Enter, a tab
+    /// the Tab key. Only for a host that said so ([`ControlMessage::TextInput`]).
+    Char(char),
 }

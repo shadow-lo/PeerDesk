@@ -20,6 +20,7 @@
 mod dpapi;
 pub mod identity;
 pub mod lan;
+pub mod sealed;
 pub mod security;
 mod session;
 pub mod wake;

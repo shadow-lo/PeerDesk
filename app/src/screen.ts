@@ -20,7 +20,7 @@ import { initLang, type Key, type Lang, pickLang, setLang, t } from "./i18n";
 import { hydrateIcons, icon } from "./icons";
 import { initTheme } from "./theme";
 import { renderTransferList, type Transfer } from "./transfers";
-import { type CursorShape, type Fit, Viewer } from "./viewer";
+import { type CursorShape, type Fit, type Quality, Viewer } from "./viewer";
 
 initTheme();
 
@@ -221,18 +221,87 @@ function renderSwitches() {
   // Without the keyboard there are no shortcuts to send.
   $("#v-keys-pick").hidden = !g?.control;
 
-  const au = $("#v-audio");
-  const on = !!g?.audio && settings.audio && (screen?.audio ?? true);
+  const au = $<HTMLButtonElement>("#v-audio");
+  // Not asked for sound, the other side says it sends none: that means nothing.
+  const none = settings.audio && screen?.audio === false;
+  const on = !!g?.audio && settings.audio && !none;
+  // Our own switch only: what is off over there cannot be turned on here.
+  au.disabled = !g?.audio || none;
   au.classList.toggle("active", on);
   au.classList.toggle("off", !on);
   au.title = t(
-    !settings.audio
-      ? "sess.audioOffHere"
-      : g?.audio
-        ? "sess.audioOn"
-        : "sess.audioOff",
+    !g?.audio ? "sess.audioOff" : none ? "sess.audioNone" : settings.audio ? "sess.audioOn" : "sess.audioOffHere",
   );
 }
+
+/** Ask for the picture anew: another monitor, another quality, sound. */
+async function restartPicture(monitor = Number($<HTMLSelectElement>("#v-monitor").value) || 0) {
+  if (!session?.granted.view) return;
+  $("#stage-msg").textContent = t("sess.switching");
+  $("#stage-msg").hidden = false;
+  try {
+    await viewer.start(monitor, currentQuality());
+  } catch (e) {
+    toast(String(e));
+  }
+}
+
+/** The sound goes on or off at once, whether from here or from the settings (`saved`: once they are). */
+async function applySound(saved?: Promise<void>) {
+  renderSwitches();
+  try {
+    if (await invoke<boolean>("set_sound", { on: settings.audio })) return;
+    // The picture came without sound. Whether there is any shows again.
+    if (screen) screen.audio = true;
+    renderSwitches();
+    // Whether to ask for sound is read from the saved settings.
+    await saved;
+    await restartPicture();
+  } catch (e) {
+    toast(String(e));
+  }
+}
+
+/** Save what was chosen on the toolbar, with what the main window changed meanwhile. */
+async function saveChoice(change: Partial<Settings>) {
+  try {
+    const now = await invoke<Settings>("get_settings");
+    await invoke("save_settings", { settings: { ...now, ...change } });
+    void emitTo("main", "toolbar-choice", change);
+  } catch (e) {
+    toast(String(e));
+  }
+}
+
+$("#v-audio").onclick = async () => {
+  settings.audio = !settings.audio;
+  $<HTMLCanvasElement>("#screen").focus();
+  await applySound(saveChoice({ audio: settings.audio }));
+};
+
+const QUALITY_TEXT = {
+  auto: "sess.qualityAuto",
+  text: "sess.qualityText",
+  smooth: "sess.qualitySmooth",
+  saver: "sess.qualitySaver",
+} as const;
+function currentQuality(): Quality {
+  const q = localStorage.getItem("quality");
+  return q !== null && Object.hasOwn(QUALITY_TEXT, q) ? (q as Quality) : "auto";
+}
+function renderQuality() {
+  const q = currentQuality();
+  const sel = $<HTMLSelectElement>("#v-quality");
+  sel.value = q;
+  sel.title = t("sess.quality", { mode: t(QUALITY_TEXT[q]) });
+  $("#v-quality-pick").classList.toggle("active", q !== "auto");
+}
+$<HTMLSelectElement>("#v-quality").onchange = async () => {
+  localStorage.setItem("quality", $<HTMLSelectElement>("#v-quality").value);
+  renderQuality();
+  $<HTMLCanvasElement>("#screen").focus();
+  await restartPicture();
+};
 
 function currentFit(): Fit {
   const f = localStorage.getItem("fit");
@@ -268,36 +337,24 @@ function syncSystemKeys() {
 $<HTMLSelectElement>("#v-keys").onchange = async () => {
   settings.system_keys = $<HTMLSelectElement>("#v-keys").value;
   syncSystemKeys();
-  try {
-    // With what the main window changed meanwhile.
-    const now = await invoke<Settings>("get_settings");
-    await invoke("save_settings", { settings: { ...now, system_keys: settings.system_keys } });
-    void emitTo("main", "system-keys", settings.system_keys);
-  } catch (e) {
-    toast(String(e));
-  }
+  await saveChoice({ system_keys: settings.system_keys });
   $<HTMLCanvasElement>("#screen").focus();
 };
 // Its menu closed without a change, the select keeps the focus, and the next
 // key (an arrow, a letter) would quietly pick and save another mode. Such a
 // key goes back to the screen instead, and on to the other side; Esc only
 // goes back. Keys that open the menu, and Tab, stay with the select.
-$<HTMLSelectElement>("#v-keys").addEventListener("keydown", (e) => {
-  if (e.key === " " || e.key === "F4" || e.key === "Tab" || (e.altKey && /^Arrow(Up|Down)$/.test(e.key))) return;
-  e.preventDefault();
-  if (e.key === "Escape") e.stopPropagation();
-  $<HTMLCanvasElement>("#screen").focus();
-});
+for (const id of ["#v-keys", "#v-quality"]) {
+  $<HTMLSelectElement>(id).addEventListener("keydown", (e) => {
+    if (e.key === " " || e.key === "F4" || e.key === "Tab" || (e.altKey && /^Arrow(Up|Down)$/.test(e.key))) return;
+    e.preventDefault();
+    if (e.key === "Escape") e.stopPropagation();
+    $<HTMLCanvasElement>("#screen").focus();
+  });
+}
 
 $<HTMLSelectElement>("#v-monitor").onchange = async (e) => {
-  const m = Number((e.target as HTMLSelectElement).value);
-  $("#stage-msg").textContent = t("sess.switching");
-  $("#stage-msg").hidden = false;
-  try {
-    await viewer.start(m);
-  } catch (err) {
-    toast(String(err));
-  }
+  await restartPicture(Number((e.target as HTMLSelectElement).value));
   $<HTMLCanvasElement>("#screen").focus();
 };
 
@@ -581,6 +638,7 @@ chat.onMessage = (m, fresh) => {
 function applyLang() {
   void syncWindowButtons();
   syncSystemKeys();
+  renderQuality();
   fillMonitors();
   renderSwitches();
   renderTransfers();
@@ -594,10 +652,12 @@ listen<string>("language", ({ payload }) => {
   if (session) applyLang();
 });
 listen("settings-changed", async () => {
+  const heard = settings?.audio;
   settings = await invoke<Settings>("get_settings");
   if (!session) return;
   syncSystemKeys();
-  renderSwitches();
+  if (settings.audio !== heard) await applySound();
+  else renderSwitches();
 });
 // The question itself is in the main window.
 listen("reverse-request", () => viewer.releaseAll());
@@ -635,7 +695,7 @@ async function init() {
   void emitTo("main", "transfers-wanted");
   if (!info.granted.view) return;
   try {
-    await viewer.start(0);
+    await viewer.start(0, currentQuality());
   } catch (e) {
     toast(t("sess.startFailed", { e: String(e) }));
   }

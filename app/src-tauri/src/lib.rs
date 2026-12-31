@@ -8,6 +8,7 @@ mod filesclip;
 mod history;
 mod i18n;
 mod imageclip;
+mod invite;
 mod keygrab;
 mod logfile;
 mod recorder;
@@ -221,7 +222,8 @@ async fn save_settings(app: AppHandle, core: State<'_, Arc<Core>>, settings: Set
 /// Full access for the devices that have it (`Device::full_access`), from now on: "on", "limited" (on, but
 /// this Windows account cannot open administrators' windows), "declined"
 /// (the person said no to Windows' question), "connected" (not while someone
-/// is connected) or "off".
+/// is connected), "off", or "left" (off, but the administrator helper is still
+/// there: nobody allowed its removal).
 #[tauri::command]
 async fn set_full_access(core: State<'_, Arc<Core>>, on: bool) -> R<&'static str> {
     let core = core.inner().clone();
@@ -231,7 +233,8 @@ async fn set_full_access(core: State<'_, Arc<Core>>, on: bool) -> R<&'static str
         if core.is_host() {
             return Ok("connected");
         }
-        let setup = tauri::async_runtime::spawn_blocking(move || admin::install(window))
+        let grant = core.admin_grant(None).map_err(err)?;
+        let setup = tauri::async_runtime::spawn_blocking(move || admin::install(window, &grant))
             .await
             .map_err(|e| e.to_string())?
             .map_err(err)?;
@@ -250,16 +253,27 @@ async fn set_full_access(core: State<'_, Arc<Core>>, on: bool) -> R<&'static str
         core.check_full_access();
         // Windows asks before the helper goes. Not while someone is connected:
         // the question would blank the screen for a viewer who cannot answer
-        // it. What stays behind is not used, and goes the next time.
-        if !core.is_host() && admin::installed() {
-            tauri::async_runtime::spawn_blocking(move || {
-                if let Err(e) = admin::remove(window) {
-                    tracing::warn!("removing the administrator helper: {e:#}");
-                }
-            });
+        // it.
+        if !core.is_host() {
+            let removed = tauri::async_runtime::spawn_blocking(move || admin::remove(window)).await;
+            if let Ok(Err(e)) = removed {
+                tracing::warn!("removing the administrator helper: {e:#}");
+            }
+        }
+        if admin::remains() {
+            answer = "left";
         }
     }
     Ok(answer)
+}
+
+/// Does the administrator helper fit the settings, or is there something the
+/// person here should do about it?
+#[tauri::command]
+async fn admin_helper_state(core: State<'_, Arc<Core>>) -> R<admin::State> {
+    let grant = core.admin_grant(None).map_err(err)?;
+    let on = core.settings.lock().unwrap().full_access;
+    Ok(admin::state(on, &grant))
 }
 
 /// The monitors to choose from for `Settings::share_monitor`.
@@ -306,8 +320,29 @@ fn set_unattended(
 }
 
 /// Give a device full access, or take it away, at once if it is connected.
+/// The administrator helper has to be told of a new one, so Windows asks.
+/// Fails with "declined" (the person said no) or "connected" (not while
+/// someone is connected: they could not see or answer the question).
 #[tauri::command]
-fn set_device_full_access(core: State<'_, Arc<Core>>, id: String, on: bool) -> R<Vec<Device>> {
+async fn set_device_full_access(
+    core: State<'_, Arc<Core>>,
+    id: String,
+    on: bool,
+) -> R<Vec<Device>> {
+    if on && core.settings.lock().unwrap().full_access {
+        let grant = core.admin_grant(Some(&id)).map_err(err)?;
+        if core.is_host() {
+            return Err("connected".into());
+        }
+        let window = core.main_handle().unwrap_or(0);
+        let setup = tauri::async_runtime::spawn_blocking(move || admin::install(window, &grant))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(err)?;
+        if setup == admin::Setup::Declined {
+            return Err("declined".into());
+        }
+    }
     let devices = {
         let mut s = core.settings.lock().unwrap();
         s.set_device_full_access(&id, on).map_err(err)?;
@@ -535,9 +570,25 @@ async fn disconnect(core: State<'_, Arc<Core>>) -> R<()> {
 async fn start_view(
     core: State<'_, Arc<Core>>,
     monitor: u32,
+    quality: core::Quality,
     channel: Channel<InvokeResponseBody>,
 ) -> R<()> {
-    core.start_view(monitor, channel).await.map_err(err)
+    core.start_view(monitor, quality, channel)
+        .await
+        .map_err(err)
+}
+
+/// Viewer: the other side's sound on or off; `false`: it takes a new
+/// `start_view`.
+#[tauri::command]
+fn set_sound(core: State<'_, Arc<Core>>, on: bool) -> R<bool> {
+    core.set_sound(on).map_err(err)
+}
+
+/// The invite link PeerDesk was opened with, once.
+#[tauri::command]
+fn take_link(core: State<'_, Arc<Core>>) -> Option<core::Invited> {
+    core.take_link()
 }
 
 #[tauri::command]
@@ -561,6 +612,13 @@ async fn send_key(core: State<'_, Arc<Core>>, code: String, down: bool) -> R<()>
         return Ok(());
     };
     core.send_input(vec![ev]).await.map_err(err)
+}
+
+/// Viewer: text from a keyboard that gives characters instead of keys.
+/// `false`: the other side's version cannot type it.
+#[tauri::command]
+async fn send_text(core: State<'_, Arc<Core>>, text: String) -> R<bool> {
+    core.send_text(&text).await.map_err(err)
 }
 
 /// Viewer: take the Windows key and other system shortcuts for the other side.
@@ -723,7 +781,7 @@ pub fn run() {
                 return;
             }
             // Full access: as administrator (admin.rs).
-            Some(admin::SETUP) => std::process::exit(admin::setup_main()),
+            Some(admin::SETUP) => std::process::exit(admin::setup_main(args.next())),
             Some(admin::REMOVE) => std::process::exit(admin::remove_main()),
             Some(admin::HELPER) => std::process::exit(admin::helper_main()),
             _ => {}
@@ -764,8 +822,12 @@ pub fn run() {
     // APPDATA, LOCALAPPDATA and WEBVIEW2_USER_DATA_FOLDER too, or the copy
     // uses (and overwrites) the real settings and ID.
     if std::env::var_os("PEERDESK_INSTANCE").is_none() {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            app.state::<Arc<Core>>().show_main();
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let core = app.state::<Arc<Core>>();
+            core.show_main();
+            if let Some(link) = invite::from_args(args) {
+                core.open_link(&link);
+            }
         }));
     }
     builder
@@ -775,6 +837,9 @@ pub fn run() {
             let core = Core::new(app.handle().clone());
             logfile::enable(core.settings.lock().unwrap().log_to_file);
             app.manage(core.clone());
+            if let Some(link) = invite::from_args(std::env::args()) {
+                core.open_link(&link);
+            }
             #[cfg(windows)]
             {
                 let core = core.clone();
@@ -846,6 +911,7 @@ pub fn run() {
             get_settings,
             save_settings,
             set_full_access,
+            admin_helper_state,
             list_monitors,
             update_device,
             remove_device,
@@ -877,10 +943,13 @@ pub fn run() {
             send_pointer,
             disconnect,
             start_view,
+            set_sound,
+            take_link,
             request_keyframe,
             set_permissions,
             send_input,
             send_key,
+            send_text,
             set_key_grab,
             show_view,
             view_state,

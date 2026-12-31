@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     sync::{
-        Mutex, OnceLock, RwLock,
+        Mutex, OnceLock,
         atomic::{AtomicIsize, AtomicU64, Ordering},
     },
     thread::JoinHandle,
@@ -29,11 +29,11 @@ use windows::Win32::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
             KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
-            MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-            MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_LBUTTON,
-            VK_RBUTTON,
+            KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+            MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+            MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+            VIRTUAL_KEY, VK_LBUTTON, VK_RBUTTON,
         },
         WindowsAndMessaging::{
             CURSORINFO, CallNextHookEx, GA_ROOT, GetAncestor, GetClipCursor, GetCursorInfo,
@@ -227,6 +227,12 @@ pub fn note_local_input() {
     LAST_LOCAL_INPUT.store(now.max(1), Ordering::Relaxed);
 }
 
+/// The viewer took the control back in the administrator helper: here, too,
+/// the person at this computer counts as idle.
+pub fn forget_local_input() {
+    LAST_LOCAL_INPUT.store(0, Ordering::Relaxed);
+}
+
 fn epoch() -> Instant {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     *EPOCH.get_or_init(Instant::now)
@@ -295,8 +301,9 @@ pub fn mouse_button_down() -> bool {
 
 /// Why the viewer's keys do nothing here right now, if so. `reach_own`: this
 /// viewer may use PeerDesk's own windows ([`Injector::set_reach_own_windows`]).
+/// `helped`: its input goes through the administrator helper.
 #[allow(unsafe_code)]
-pub fn input_blocked(reach_own: bool) -> Option<BlockedBy> {
+pub fn input_blocked(reach_own: bool, helped: bool) -> Option<BlockedBy> {
     // SAFETY: plain window queries.
     let front = unsafe { GetForegroundWindow() };
     if front.is_invalid() {
@@ -305,7 +312,7 @@ pub fn input_blocked(reach_own: bool) -> Option<BlockedBy> {
     if is_ours(front) {
         return (!reach_own).then_some(BlockedBy::PeerDesk);
     }
-    if RELAY.read().unwrap().is_some() {
+    if helped {
         return None; // the administrator helper reaches every window
     }
     let mut pid = 0;
@@ -516,7 +523,9 @@ fn turn(idle: Option<Duration>, ev: &InputEvent, repeat: bool) -> Turn {
     let meant = !repeat
         && matches!(
             ev,
-            InputEvent::MouseButton { down: true, .. } | InputEvent::Key { down: true, .. }
+            InputEvent::MouseButton { down: true, .. }
+                | InputEvent::Key { down: true, .. }
+                | InputEvent::Char(_)
         );
     match idle {
         None => Turn::Remote,
@@ -996,6 +1005,8 @@ impl Injector {
                 self.release_all();
                 Ok(())
             }
+            InputEvent::Char(_) if !self.reach_own && own_window_has_focus() => Ok(()),
+            InputEvent::Char(c) => send(&typed(c)),
         }
     }
 
@@ -1145,16 +1156,44 @@ fn key(scancode: u16, extended: bool, down: bool) -> INPUT {
     }
 }
 
-#[allow(unsafe_code)]
-fn send(inputs: &[INPUT]) -> Result<()> {
-    if inputs.is_empty() || relayed(inputs) {
-        return Ok(());
+/// The key presses that type `c` on any keyboard layout. Line breaks and tabs
+/// are the keys: programs act on those, not on the characters. Nothing for
+/// other control characters.
+fn typed(c: char) -> Vec<INPUT> {
+    const ENTER: u16 = 0x1C;
+    const TAB: u16 = 0x0F;
+    let tap = |scancode| vec![key(scancode, false, true), key(scancode, false, false)];
+    match c {
+        '\n' | '\r' => return tap(ENTER),
+        '\t' => return tap(TAB),
+        c if c.is_control() => return Vec::new(),
+        _ => {}
     }
-    send_here(inputs)
+    let unit = |unit: u16, flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: KEYEVENTF_UNICODE | flags,
+                time: 0,
+                dwExtraInfo: OUR_INPUT,
+            },
+        },
+    };
+    // Both halves of a pair (an emoji) go down before they come up.
+    let mut buf = [0; 2];
+    let units = c.encode_utf16(&mut buf);
+    let down = units.iter().map(|u| unit(*u, KEYBD_EVENT_FLAGS(0)));
+    let up = units.iter().map(|u| unit(*u, KEYEVENTF_KEYUP));
+    down.chain(up).collect()
 }
 
 #[allow(unsafe_code)]
-fn send_here(inputs: &[INPUT]) -> Result<()> {
+fn send(inputs: &[INPUT]) -> Result<()> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
     // SAFETY: `inputs` is a valid slice of fully initialised INPUT structs.
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
@@ -1163,83 +1202,6 @@ fn send_here(inputs: &[INPUT]) -> Result<()> {
         bail!("input blocked by Windows (elevated window or secure desktop?)");
     }
     Ok(())
-}
-
-/// Takes encoded input for the administrator helper ([`inject`] there);
-/// `false` when the helper is gone.
-pub type Relay = Box<dyn Fn(Vec<u8>) -> bool + Send + Sync>;
-static RELAY: RwLock<Option<Relay>> = RwLock::new(None);
-
-/// Send what the [`Injector`] does through a helper that runs as
-/// administrator, or (`None`) do it here again. Windows drops, without an
-/// error, what an ordinary process sends to an administrator's window
-/// (Task Manager, say).
-pub fn set_relay(relay: Option<Relay>) {
-    *RELAY.write().unwrap() = relay;
-}
-
-/// Hand `inputs` to the relay, if there is one that works.
-fn relayed(inputs: &[INPUT]) -> bool {
-    match RELAY.read().unwrap().as_ref() {
-        None => return false,
-        Some(relay) if relay(inputs.iter().flat_map(encode).collect()) => return true,
-        Some(_) => {}
-    }
-    tracing::warn!("the administrator helper ended; input goes the ordinary way");
-    set_relay(None);
-    false
-}
-
-/// Bytes of one encoded input: what it is, then four numbers.
-pub const RECORD: usize = 17;
-
-#[allow(unsafe_code)]
-fn encode(i: &INPUT) -> [u8; RECORD] {
-    // SAFETY: `type` says which member of the union is set; this crate makes
-    // only these two kinds.
-    let (kind, n) = unsafe {
-        if i.r#type == INPUT_MOUSE {
-            let m = i.Anonymous.mi;
-            (0, [m.dx as u32, m.dy as u32, m.mouseData, m.dwFlags.0])
-        } else {
-            let k = i.Anonymous.ki;
-            (1, [u32::from(k.wScan), k.dwFlags.0, 0, 0])
-        }
-    };
-    let mut out = [kind; RECORD];
-    for (to, n) in out[1..].as_chunks_mut().0.iter_mut().zip(n) {
-        *to = n.to_le_bytes();
-    }
-    out
-}
-
-fn decode(b: &[u8; RECORD]) -> Option<INPUT> {
-    let n = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-    match b[0] {
-        0 => Some(mouse(
-            n(1) as i32,
-            n(5) as i32,
-            n(9),
-            MOUSE_EVENT_FLAGS(n(13)),
-        )),
-        1 => {
-            let flags = KEYBD_EVENT_FLAGS(n(5));
-            Some(key(
-                n(1) as u16,
-                flags.contains(KEYEVENTF_EXTENDEDKEY),
-                !flags.contains(KEYEVENTF_KEYUP),
-            ))
-        }
-        _ => None,
-    }
-}
-
-/// In the administrator helper: do what a [`Relay`] was given.
-pub fn inject(record: &[u8; RECORD]) -> Result<()> {
-    match decode(record) {
-        Some(input) => send_here(&[input]),
-        None => bail!("unknown input record"),
-    }
 }
 
 #[cfg(test)]
@@ -1277,21 +1239,39 @@ mod tests {
         };
         assert_eq!(turn(ms(2000), &key, true), Turn::Local);
         assert_eq!(turn(ms(2000), &key, false), Turn::TakeBack);
+        // Typing on a phone means it as much as a key does.
+        assert_eq!(turn(ms(900), &InputEvent::Char('a'), false), Turn::Local);
+        assert_eq!(
+            turn(ms(2000), &InputEvent::Char('a'), false),
+            Turn::TakeBack
+        );
     }
 
     #[test]
-    fn relayed_input_arrives_unchanged() {
-        for input in [
-            move_input(65535, 12),
-            button_input(MouseButton::Forward, true),
-            mouse(0, 0, (-120i32) as u32, MOUSEEVENTF_WHEEL),
-            key(0x5B, true, true),
-            key(0x1E, false, false),
-        ] {
-            let bytes = encode(&input);
-            assert_eq!(encode(&decode(&bytes).unwrap()), bytes);
-        }
-        assert!(decode(&[9; RECORD]).is_none());
+    #[allow(unsafe_code)]
+    fn characters_become_key_presses() {
+        let keys = |c| -> Vec<(u16, u32)> {
+            typed(c)
+                .iter()
+                // SAFETY: `typed` makes keyboard input only.
+                .map(|i| unsafe { (i.Anonymous.ki.wScan, i.Anonymous.ki.dwFlags.0) })
+                .collect()
+        };
+        let (unicode, up) = (KEYEVENTF_UNICODE.0, KEYEVENTF_KEYUP.0);
+        assert_eq!(keys('ğ'), [(0x11F, unicode), (0x11F, unicode | up)]);
+        assert_eq!(
+            keys('😀'),
+            [
+                (0xD83D, unicode),
+                (0xDE00, unicode),
+                (0xD83D, unicode | up),
+                (0xDE00, unicode | up),
+            ]
+        );
+        let scan = KEYEVENTF_SCANCODE.0;
+        assert_eq!(keys('\n'), [(0x1C, scan), (0x1C, scan | up)]);
+        assert_eq!(keys('\t'), [(0x0F, scan), (0x0F, scan | up)]);
+        assert!(keys('\u{8}').is_empty() && keys('\0').is_empty());
     }
 
     #[test]
