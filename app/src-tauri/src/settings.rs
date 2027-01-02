@@ -54,6 +54,10 @@ pub struct Settings {
     /// Only devices from `devices` may send connection requests; everyone
     /// else is turned away without asking.
     pub restricted: bool,
+    /// Who may see that this device is online: "devices" (the ones in
+    /// `devices`; also for settings from before it), "nobody" or "everyone"
+    /// (whoever knows the ID). See `peerdesk_net::presence`.
+    pub presence: String,
     /// Master switch for unattended access (see `Device::unattended`).
     pub unattended: bool,
     /// Master switch for full access (see `Device::full_access`): with
@@ -118,6 +122,7 @@ impl Default for Settings {
             port: 0,
             lan_discovery: true,
             restricted: false,
+            presence: "devices".into(),
             unattended: false,
             full_access: false,
             close_to_tray: true,
@@ -209,7 +214,20 @@ impl Settings {
         if self.port != 0 && self.port < MIN_PORT {
             anyhow::bail!("the port must be between {MIN_PORT} and 65535");
         }
+        if !["devices", "nobody", "everyone"].contains(&self.presence.as_str()) {
+            anyhow::bail!("unknown choice for the online status");
+        }
         Ok(())
+    }
+
+    /// Who may see that this device is online. A value nobody could have
+    /// chosen (a file changed by hand) reads as the default.
+    pub fn visibility(&self) -> peerdesk_net::Visibility {
+        match self.presence.as_str() {
+            "nobody" => peerdesk_net::Visibility::Nobody,
+            "everyone" => peerdesk_net::Visibility::Everyone,
+            _ => peerdesk_net::Visibility::Devices,
+        }
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
@@ -397,6 +415,27 @@ mod tests {
         s.touch_device("pinned", None);
         let d = s.devices.iter().find(|d| d.id == "pinned").unwrap();
         assert_eq!(d.remote_name, "OFIS-PC");
+    }
+
+    #[test]
+    fn online_status_is_for_listed_devices_unless_chosen_otherwise() {
+        use peerdesk_net::Visibility;
+        // Settings from before the choice existed.
+        let mut s: Settings = serde_json::from_str(r#"{"restricted":true}"#).unwrap();
+        assert_eq!(s.visibility(), Visibility::Devices);
+        assert!(s.validate().is_ok());
+        for (choice, means) in [
+            ("nobody", Visibility::Nobody),
+            ("everyone", Visibility::Everyone),
+            ("devices", Visibility::Devices),
+        ] {
+            s.presence = choice.into();
+            assert_eq!(s.visibility(), means);
+            assert!(s.validate().is_ok());
+        }
+        s.presence = "friends".into();
+        assert!(s.validate().is_err());
+        assert_eq!(s.visibility(), Visibility::Devices);
     }
 
     #[test]

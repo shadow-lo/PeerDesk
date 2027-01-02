@@ -195,6 +195,7 @@ export const en = {
   "dev.pin": "Pin",
   "dev.clickToConnect": "Click to connect",
   "dev.local": "On the same local network as you right now",
+  "dev.online": "Online",
   "dev.settings": "Device settings",
   "dev.name": "Name",
   "dev.namePlaceholder": "E.g. Mum's computer",
@@ -293,6 +294,12 @@ export const en = {
   "set.restricted": "Restricted request mode",
   "set.restrictedHint": 
     "Only devices you've connected with before or added to your list can send requests. Everyone else's request is declined without asking you.",
+  "set.presence": "My online status",
+  "set.presenceHint":
+    "Who sees in their device list that this computer is on. Nothing else is told, and never your IP address. Someone who knows your ID can still find out by sending a request.",
+  "set.presenceNobody": "Nobody",
+  "set.presenceDevices": "Only devices on my list",
+  "set.presenceEveryone": "Everyone who knows my ID",
   "set.fullAccess": "Full access",
   "set.fullAccessHint": "Only devices with \"Full access\" ticked (edit the device) can also use PeerDesk itself and administrator windows such as Task Manager while they have control. For everyone else they stay closed. Not Windows' permission prompt (UAC) or the lock screen.",
   "set.fullAccessConfirm": "From now on, devices with \"Full access\" ticked (edit the device) can use this computer as an administrator while they have control, and change PeerDesk's settings too. Nobody else who connects can. Windows will ask for administrator permission once.",

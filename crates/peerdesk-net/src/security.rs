@@ -6,6 +6,10 @@
 //! - Rate limits: per peer ID (stops prompt spam) and for everyone together
 //!   (stops spam with throwaway IDs).
 //!
+//! - Online status: who may learn that this device is on ([`Visibility`]),
+//!   and how often they may ask. Counted apart from connection requests, so
+//!   neither can use up the other's allowance.
+//!
 //! The approval dialog is always required on top of this.
 
 use std::{
@@ -23,6 +27,23 @@ const WINDOW: Duration = Duration::from_secs(60);
 const PER_PEER_REQUESTS: usize = 5;
 /// Connection requests from everyone together per minute.
 const GLOBAL_REQUESTS: usize = 30;
+/// Questions about the online status one device may ask per minute. A device
+/// asks once a minute, and again when its window comes back.
+const PER_PEER_ASKS: usize = 6;
+/// Such questions from all devices not on the user's list together per minute.
+const GLOBAL_ASKS: usize = 60;
+
+/// Who may learn that this device is online (see [`crate::presence`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Visibility {
+    /// Nobody: every question goes unanswered.
+    #[default]
+    Nobody,
+    /// The devices on the user's list.
+    Devices,
+    /// Whoever knows the ID.
+    Everyone,
+}
 
 #[derive(Default)]
 pub struct Security {
@@ -38,6 +59,11 @@ struct State {
     known: HashSet<NodeId>,
     requests: HashMap<NodeId, VecDeque<Instant>>,
     all_requests: VecDeque<Instant>,
+    visibility: Visibility,
+    /// Answered questions about the online status, by who asked.
+    asks: HashMap<NodeId, VecDeque<Instant>>,
+    /// Those of devices not on the list.
+    all_asks: VecDeque<Instant>,
 }
 
 impl Security {
@@ -58,6 +84,48 @@ impl Security {
 
     pub fn restricted(&self) -> bool {
         self.state.lock().unwrap().allowed.is_some()
+    }
+
+    /// Who may learn that this device is online. Nobody, until this is called.
+    pub fn set_visibility(&self, visibility: Visibility) {
+        self.state.lock().unwrap().visibility = visibility;
+    }
+
+    /// Whether `asker` (a proven ID) is told now that this device is online.
+    /// Everybody else gets no answer at all, whatever the reason.
+    pub fn may_see(&self, asker: NodeId) -> bool {
+        self.may_see_at(asker, Instant::now())
+    }
+
+    fn may_see_at(&self, asker: NodeId, now: Instant) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let known = st.known.contains(&asker);
+        match st.visibility {
+            Visibility::Nobody => return false,
+            Visibility::Devices if !known => return false,
+            Visibility::Devices | Visibility::Everyone => {}
+        }
+        st.asks.retain(|_, q| {
+            prune(q, now);
+            !q.is_empty()
+        });
+        prune(&mut st.all_asks, now);
+        if st
+            .asks
+            .get(&asker)
+            .is_some_and(|q| q.len() >= PER_PEER_ASKS)
+        {
+            return false;
+        }
+        // As with requests: strangers share one budget, listed devices do not.
+        if !known {
+            if st.all_asks.len() >= GLOBAL_ASKS {
+                return false;
+            }
+            st.all_asks.push_back(now);
+        }
+        st.asks.entry(asker).or_default().push_back(now);
+        true
     }
 
     /// Decide whether a connection request may reach the approval dialog.
@@ -154,6 +222,47 @@ mod tests {
         }
         assert_eq!(s.check(peer(1)), Err(RejectReason::RateLimited));
         assert_eq!(s.check(peer(2)), Ok(()));
+    }
+
+    #[test]
+    fn online_status_is_told_to_whom_the_user_chose() {
+        let s = Security::new();
+        s.set_known([peer(1)].into());
+        // Nobody, until the app says otherwise.
+        assert!(!s.may_see(peer(1)));
+        s.set_visibility(Visibility::Devices);
+        assert!(s.may_see(peer(1)));
+        assert!(!s.may_see(peer(2)));
+        s.set_visibility(Visibility::Everyone);
+        assert!(s.may_see(peer(2)));
+        s.set_visibility(Visibility::Nobody);
+        assert!(!s.may_see(peer(1)));
+        assert!(!s.may_see(peer(2)));
+    }
+
+    #[test]
+    fn questions_are_limited_apart_from_requests() {
+        let s = Security::new();
+        s.set_known([peer(200)].into());
+        s.set_visibility(Visibility::Everyone);
+        for _ in 0..PER_PEER_ASKS {
+            assert!(s.may_see(peer(1)));
+        }
+        assert!(!s.may_see(peer(1)));
+        // Its connection requests are still its own.
+        assert_eq!(s.check(peer(1)), Ok(()));
+        // Strangers share one budget; a listed device is not held up by it.
+        for n in 0..(GLOBAL_ASKS - PER_PEER_ASKS) as u8 {
+            assert!(s.may_see(peer(n + 2)));
+        }
+        assert!(!s.may_see(peer(150)));
+        assert!(s.may_see(peer(200)));
+        // A minute later everybody may ask again, and nothing is kept.
+        let later = Instant::now() + WINDOW + Duration::from_secs(1);
+        assert!(s.may_see_at(peer(1), later));
+        let st = s.state.lock().unwrap();
+        assert_eq!(st.asks.len(), 1);
+        assert_eq!(st.all_asks.len(), 1);
     }
 
     #[test]

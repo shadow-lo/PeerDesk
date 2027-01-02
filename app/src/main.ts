@@ -45,6 +45,8 @@ interface Settings {
   /** Find devices on the local network and be found there. */
   lan_discovery: boolean;
   restricted: boolean;
+  /** Who may see that this device is online: "devices", "nobody" or "everyone". */
+  presence: string;
   unattended: boolean;
   /** Master switch for `Device.full_access`. */
   full_access: boolean;
@@ -277,6 +279,13 @@ let lan: LanDevice[] = [];
 let lanBlocked = false;
 /** Recent unpinned devices shown on the home page. */
 const RECENT = 5;
+/** Listed devices that said they are online when they were last asked. */
+let online = new Set<string>();
+/** The devices to ask: the ones shown on the home page, but for those on the
+ *  local network, which are seen there. */
+let askable: string[] = [];
+let asking = false;
+let askedAt = 0;
 
 // ----- window -----
 
@@ -536,7 +545,8 @@ function sortedDevices() {
 /** A device card; `local`: on the local network right now. */
 function deviceCard(d: Device, local: boolean, saved = true) {
   const el = document.createElement("div");
-  el.className = local ? "device local" : "device";
+  const isOnline = saved && !local && online.has(d.id);
+  el.className = local ? "device local" : isOnline ? "device online" : "device";
   // "LOCAL" is a mark like a logo: the same in every language.
   el.innerHTML = `
     <div class="dev-icon">${icon("monitor", 18)}</div>
@@ -551,8 +561,17 @@ function deviceCard(d: Device, local: boolean, saved = true) {
     ${local ? `<span class="local-badge" title="${t("dev.local")}">LOCAL</span>` : ""}`;
   const named = d.name || d.remote_name;
   el.querySelector("strong")!.textContent = named || shortId(d.id);
-  const seen = saved && !local ? ago(d.last_seen) : "";
-  el.querySelector("small")!.textContent = [named && shortId(d.id), seen].filter(Boolean).join(" · ") || t("dev.clickToConnect");
+  // Online now says more than when it was last connected.
+  const seen = saved && !local && !isOnline ? ago(d.last_seen) : "";
+  const about = [named && shortId(d.id), seen].filter(Boolean).join(" · ");
+  const small = el.querySelector("small")!;
+  small.textContent = about || (isOnline ? "" : t("dev.clickToConnect"));
+  if (isOnline) {
+    const word = document.createElement("span");
+    word.className = "online-word";
+    word.textContent = t("dev.online");
+    small.append(about ? " · " : "", word);
+  }
   el.title = `${d.id}\n${t("dev.clickToConnect")}`;
   el.onclick = (e) => {
     const act = (e.target as HTMLElement).closest<HTMLElement>("[data-act]")?.dataset.act;
@@ -580,6 +599,7 @@ function renderDevices() {
   const all = sortedDevices().filter((d) => !lan.some((l) => l.id === d.id));
   const pinned = all.filter((d) => d.pinned);
   const shown = [...pinned, ...all.filter((d) => !d.pinned).slice(0, RECENT)];
+  askable = shown.map((d) => d.id);
 
   $("#devices").replaceChildren(...shown.map((d) => deviceCard(d, false)));
   $("#devices-empty").hidden = shown.length > 0;
@@ -613,6 +633,35 @@ listen<LanDevice[]>("lan-devices", ({ payload }) => {
   lan = payload;
   // Before the settings arrive at start-up: `init` draws them.
   if (settings) renderDevices();
+});
+
+/**
+ * Ask the devices on the home page whether they are online. Each one answers
+ * as its user chose (Settings, Security), or not at all; whoever does not
+ * answer stays as it is shown otherwise. Nobody is asked while this window is
+ * not on screen or this device is incognito: the list is then empty.
+ */
+async function askOnline() {
+  if (asking || !settings) return;
+  asking = true;
+  askedAt = Date.now();
+  try {
+    const ids = askable.length ? await invoke<string[] | null>("online_devices", { ids: askable }) : [];
+    const now = new Set(ids ?? []);
+    if (now.size !== online.size || [...now].some((id) => !online.has(id))) {
+      online = now;
+      renderDevices();
+    }
+  } catch {
+    // Asked again in a minute.
+  } finally {
+    asking = false;
+  }
+}
+setInterval(() => void askOnline(), 60_000);
+// Back at the window after a while: what was true then may not be now.
+window.addEventListener("focus", () => {
+  if (Date.now() - askedAt > 15_000) void askOnline();
 });
 
 async function setDevice(id: string, change: { name?: string; pinned?: boolean }) {
@@ -958,6 +1007,7 @@ function fillSettings() {
   $("#s-incognito-note").textContent = incognito ? t("set.incognitoNote", { name: incognito }) : "";
   input("#s-log").checked = settings.log_to_file;
   input("#s-restricted").checked = settings.restricted;
+  $<HTMLSelectElement>("#s-presence").value = settings.presence;
   input("#s-unattended").checked = settings.unattended;
   input("#s-wake").checked = settings.allow_wake;
   void renderWakeProblem();
@@ -1087,6 +1137,8 @@ const bindSwitch = (
   input(sel).onchange = () => saveSettings({ [key]: input(sel).checked });
 };
 bindSwitch("#s-restricted", "restricted");
+$<HTMLSelectElement>("#s-presence").onchange = () =>
+  saveSettings({ presence: $<HTMLSelectElement>("#s-presence").value });
 input("#s-wake").onchange = async () => {
   await saveSettings({ allow_wake: input("#s-wake").checked });
   void renderWakeProblem();
@@ -1790,6 +1842,8 @@ listen<NodeInfo>("node", ({ payload }) => {
   netError = null;
   setIncognito(payload.incognito);
   renderNode();
+  // The network is there (again), or this device is incognito now.
+  void askOnline();
 });
 
 // The network could not start (a taken port, say) and stays offline.
@@ -1823,6 +1877,7 @@ async function init() {
   // The network may have failed to start before this page was there.
   netError = await invoke<NetError | null>("node_error");
   renderNode();
+  void askOnline();
   // Re-check reachability now and then (Wi-Fi changes, sleep), refresh "x minutes ago".
   setInterval(async () => {
     const n = await invoke<NodeInfo | null>("node_info");

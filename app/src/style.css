@@ -307,6 +307,14 @@ button.chip.trust:focus-visible { box-shadow: 0 0 0 3px color-mix(in srgb, var(-
 }
 .device.local:hover { border-color: color-mix(in srgb, var(--green) 55%, transparent); }
 .device.local .dev-icon { color: var(--green); background: color-mix(in srgb, var(--green) 13%, transparent); }
+/* Said that it is online when it was last asked. */
+.device.online .dev-icon { position: relative; }
+.device.online .dev-icon::after {
+  content: ""; position: absolute; right: -3px; bottom: -3px; width: 9px; height: 9px; border-radius: 50%;
+  background: var(--green); border: 2px solid var(--card); transition: border-color .15s;
+}
+.device.online:hover .dev-icon::after { border-color: var(--card-hi); }
+.device .online-word { color: var(--green); }
 .local-badge {
   flex: none; padding: 3px 7px; border-radius: 6px; font-size: 10px; font-weight: 700; letter-spacing: .07em; color: var(--green);
   border: 1px solid color-mix(in srgb, var(--green) 40%, transparent); background: color-mix(in srgb, var(--green) 13%, transparent);

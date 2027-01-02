@@ -15,6 +15,12 @@ pub const ALPN: &[u8] = b"peerdesk/2";
 /// address is only handed out in [`SessionTicket`] after approval.
 pub const SESSION_ALPN: &[u8] = b"peerdesk-session/2";
 
+/// ALPN of the question "are you online?", put to the doorbell endpoint
+/// outside any session (see `peerdesk_net::presence`). A version that does
+/// not know it refuses the connection while it is set up, so nothing else
+/// changes for it: no protocol number and no feature level are needed.
+pub const PRESENCE_ALPN: &[u8] = b"peerdesk-presence/1";
+
 /// Most files one clipboard announcement may list.
 pub const MAX_CLIP_FILES: usize = 500;
 

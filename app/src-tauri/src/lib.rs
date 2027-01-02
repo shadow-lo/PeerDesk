@@ -505,6 +505,13 @@ fn lan_devices(core: State<'_, Arc<Core>>) -> Vec<LanDevice> {
     core.lan_devices()
 }
 
+/// Which of the listed devices `ids` are online and let this one know.
+/// `None`: nobody was asked (see `Core::online_devices`).
+#[tauri::command]
+async fn online_devices(core: State<'_, Arc<Core>>, ids: Vec<String>) -> R<Option<Vec<String>>> {
+    Ok(core.online_devices(ids).await)
+}
+
 /// Host: ask the viewer to swap sides.
 #[tauri::command]
 async fn request_reverse(core: State<'_, Arc<Core>>) -> R<()> {
@@ -846,6 +853,7 @@ pub fn run() {
             cancel_connect,
             lan_devices,
             lan_blocked,
+            online_devices,
             open_network_settings,
             wakeable,
             wake_problem,
