@@ -185,6 +185,7 @@ export const tr = {
   "dev.pin": "Sabitle",
   "dev.clickToConnect": "Bağlanmak için tıkla",
   "dev.local": "Şu an seninle aynı yerel ağda",
+  "dev.online": "Çevrimiçi",
   "dev.settings": "Cihaz ayarları",
   "dev.name": "İsim",
   "dev.namePlaceholder": "Örn. Annemin bilgisayarı",
@@ -277,6 +278,12 @@ export const tr = {
   "set.restricted": "Kısıtlı istek modu",
   "set.restrictedHint":
     "Sadece daha önce bağlandığın ya da listene eklediğin cihazlar istek atabilir. Diğerlerinin isteği sana sorulmadan reddedilir.",
+  "set.presence": "Çevrimiçi durumum",
+  "set.presenceHint":
+    "Bu bilgisayarın açık olduğunu cihaz listesinde kimlerin göreceği. Başka hiçbir bilgi gitmez, IP adresin de gitmez. ID'ni bilen biri istek göndererek yine de anlayabilir.",
+  "set.presenceNobody": "Kimse görmesin",
+  "set.presenceDevices": "Yalnızca kayıtlı cihazlarım",
+  "set.presenceEveryone": "ID'mi bilen herkes",
   "set.fullAccess": "Tam erişim",
   "set.fullAccessHint": "Sadece Düzenle'de \"Tam erişim\" tikini açtığın cihazlar, kontrol izni varken PeerDesk'i ve Görev Yöneticisi gibi yönetici pencerelerini de kullanabilir. Diğer herkese kapalı kalır. Windows'un onay ekranı (UAC) ve kilit ekranı hariç.",
   "set.fullAccessConfirm": "Bundan sonra Düzenle'de \"Tam erişim\" tikini açtığın cihazlar, kontrol izni varken bu bilgisayarı yönetici gibi kullanabilir, PeerDesk'in ayarlarını da değiştirebilir. Diğer bağlananlar bunu yapamaz. Windows bir kez yönetici izni isteyecek.",

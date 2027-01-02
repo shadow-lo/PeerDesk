@@ -1,6 +1,7 @@
 //! PeerDesk networking layer on top of iroh.
 //!
-//! Every node runs two endpoints:
+//! Every node runs two endpoints, and a third one while it asks other devices
+//! whether they are online (see [`presence`]):
 //!
 //! - **Doorbell** (the user's permanent ID): relay-only, it has no IP
 //!   transports at all. Connection requests, the allow-list check and the approval
@@ -14,12 +15,14 @@
 //! Modules:
 //! - [`identity`]: persistent node key, DPAPI-encrypted on Windows.
 //! - [`lan`]: finding other devices on the local network.
+//! - [`presence`]: online status, asked and answered outside any session.
 //! - [`security`]: restricted mode (allow-list) and rate limits.
 //! - [`Session`]: one approved peer connection with a framed control stream.
 
 mod dpapi;
 pub mod identity;
 pub mod lan;
+pub mod presence;
 pub mod sealed;
 pub mod security;
 mod session;
@@ -40,7 +43,7 @@ use iroh::{
     endpoint::{BindOpts, Connection, QuicTransportConfig, RecvStream, SendStream, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
-use peerdesk_proto::{Permissions, SESSION_ALPN};
+use peerdesk_proto::{PRESENCE_ALPN, Permissions, SESSION_ALPN};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 pub use iroh::EndpointId as NodeId;
@@ -48,7 +51,7 @@ pub use iroh::EndpointId as NodeId;
 pub use iroh::SecretKey;
 pub use peerdesk_proto::ALPN;
 pub use peerdesk_transfer::Transfer;
-pub use security::Security;
+pub use security::{Security, Visibility};
 use session::Knock;
 pub use session::{
     APPROVAL_TIMEOUT, IncomingRequest, IncomingSession, PathInfo, PathKind, Rejected, Session,
@@ -212,6 +215,7 @@ pub struct Node {
     incompatible: Mutex<mpsc::Receiver<NodeId>>,
     shared: Arc<Shared>,
     transfer: Transfer,
+    asking: Arc<presence::Asking>,
 }
 
 impl Node {
@@ -232,6 +236,10 @@ impl Node {
             }
         }
 
+        let asking = Arc::new(presence::Asking::new(
+            secret_key.clone(),
+            opts.relay.clone(),
+        ));
         let mut door = Endpoint::builder(presets::N0)
             .secret_key(secret_key)
             .relay_mode(opts.relay.mode());
@@ -302,6 +310,7 @@ impl Node {
         .await?;
         let (tx, rx) = mpsc::channel(8);
         let (incompatible_tx, incompatible_rx) = mpsc::channel(8);
+        let me = door.id();
         let door = Router::builder(door)
             .accept(
                 ALPN,
@@ -309,6 +318,13 @@ impl Node {
                     tx,
                     incompatible_tx,
                     shared: shared.clone(),
+                },
+            )
+            .accept(
+                PRESENCE_ALPN,
+                presence::PresenceProtocol {
+                    shared: shared.clone(),
+                    me,
                 },
             )
             .spawn();
@@ -328,6 +344,7 @@ impl Node {
             incompatible: Mutex::new(incompatible_rx),
             shared,
             transfer,
+            asking,
         })
     }
 
@@ -394,6 +411,13 @@ impl Node {
         session::client_handshake(conn, &self.shared, name).await
     }
 
+    /// Whether `peer` is online and lets this device know (see [`presence`]).
+    /// `false` as well for a device that keeps it to itself, an older version
+    /// and one that cannot be reached: they cannot be told apart.
+    pub async fn is_online(&self, peer: NodeId) -> bool {
+        self.asking.is_online(self.door.endpoint(), peer).await
+    }
+
     /// Wait for the next connection request that passed the automatic checks.
     /// `None` once the node is shut down.
     pub async fn accept(&self) -> Option<IncomingSession> {
@@ -409,6 +433,7 @@ impl Node {
 
     /// Gracefully close all connections and the transfer store.
     pub async fn close(&self) {
+        self.asking.close().await;
         for router in [&self.door, &self.session] {
             if let Err(e) = router.shutdown().await {
                 tracing::warn!("router shutdown: {e}");

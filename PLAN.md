@@ -18,6 +18,7 @@ Farklı şehirlerdeki iki kişinin düşük gecikmeyle, yüksek görüntü kalit
 Çalışan özellikler (tek bilgisayarda iki kimlikle uçtan uca test edildi):
 
 - ID ile bağlanma, onay penceresi, kısıtlı istek modu (sadece listedeki cihazlar), deneme sınırı, ID yenileme.
+- Çevrimiçi durumu: açık olan kayıtlı cihazın yanında yeşil nokta ve “Çevrimiçi”; kimin göreceğini açık olan taraf ayardan seçer (varsayılan: listesindeki cihazlar).
 - Cihaz adları: `Hello.name` / `Accepted.name` (gizli modda uydurma bir ad, ör. `PeerDesk-7K3F`), alıcıda `clean_name` ile temizlenir. Geçmişte `remote_name` olarak saklanır.
 - Onaydan önce IP sızmaz (kapı uç noktası sadece relay). "IP adresimi hiç gösterme" (`private_mode`): her şey relay üzerinden.
 - Ekran yayını: WGC yakalama, H.264 (CPU openh264 veya Media Foundation donanım encoder: NVENC/AMF/QSV), WebCodecs decode. Yerelde doğrudan bağlantıda 46–48 fps ölçüldü.
@@ -72,6 +73,8 @@ Ağ katmanı: **Iroh 1.5** (QUIC, hole punching, Node ID = public key).
 
 1. **Kapı (doorbell)**: kalıcı kimlik anahtarı, **sadece relay** (IP transport'u yok), ALPN `peerdesk/2`. Bağlantı isteği (`Hello`), izin listesi kontrolü ve onay buradan geçer. Karşı taraf ID'yi bilse bile IP öğrenemez.
 2. **Oturum (session)**: her açılışta yeni anahtar, ALPN `peerdesk-session/2`. Onaydan sonra adresi tek kullanımlık bir `SessionTicket` ile verilir, izleyen `Join` ile bağlanır. Görüntü, kontrol, ses ve dosyalar buradan, mümkünse doğrudan P2P akar. `private_mode` açıkken bu da relay-only.
+
+3. **Soru (çevrimiçi durumu)**: yalnızca başka cihazlara “açık mısın” diye sorarken açılan üçüncü uç nokta. Her açılışında yeni anahtar, kapı gibi **sadece relay**, hiçbir yere yayımlanmaz; kapıya ALPN `peerdesk-presence/1` ile bağlanır, son sorudan 150 sn sonra kapanır. Ayrıntı: Güvenlik → Çevrimiçi durumu.
 
 Dosya aktarımı aynı oturum uç noktasında `iroh-blobs` ALPN'i ile çalışır. Alınan her aktarım kendi deposuna iner (`blobs-recv/<kök hash>`); dosyalar yazılınca depo silinir, böylece İndirilenler'deki dosya taşınsa ya da silinse de aynı içerik yeniden alınabilir. Yarıda kalan aktarımların en yeni üçü, kaldığı yerden devam edebilmek için bir hafta tutulur (yeniden başlatmadan sonra da). `blobs` deposu yalnızca kendi tekliflerimizi sunar ve her açılışta boş başlar.
 
@@ -152,6 +155,12 @@ Dosya aktarımı aynı oturum uç noktasında `iroh-blobs` ALPN'i ile çalışı
 - **Gözetimsiz oturumda dosya teklifi**: oturum gözetimsiz erişimle başladıysa paylaşan taraftaki dosya teklifleri sorulmadan kabul edilir (başında kimse yok; cihaza dosya izni verilmiş olmalı, teklif aynı denetimlerden geçer). Bekleyenlerle birlikte diskte 5 GiB'den az yer bırakacak teklif reddedilir (`KEEP_FREE`). Sıradan oturumda hep sorulur.
 - **Akış**: gönderilmemiş karelerin onayı yok sayılır, istenen bit hızı en çok 100 Mbit/sn'dir, izleyenin anahtar kare isteği en sık 500 ms'de bir karşılanır (istek düşmez, bekler).
 - **Taraf değiştirme**: izinler oturumda durur ve oturum taraf değişince sürer; bu yüzden izinler yalnızca hâlâ süren taraf için, yuva kilidi altında değişir (`Core::set_granted`), biten taraf hiçbir izin okumaz (`Active::granted`). Soru ilk saniyede “evet” kabul etmez, basılı tutulan tuş hiç sayılmaz, fare ve klavye kapalı gelir; yanıtsız istek 60 sn sonra “hayır” sayılır, iki “hayır”dan sonra yenisi sorulmaz (`REVERSE_DECLINES`, `REVERSE_WAIT`, `REVERSE_GAP`).
+- **Çevrimiçi durumu** (`peerdesk-net/src/presence.rs`; kullanıcı kararları, 2 Ocak 2027): kayıtlı bir cihaz, oturum kurmadan karşı cihazın açık olduğunu görebilir. Kimin göreceğini açık olan taraf seçer: `Settings::presence` = `"devices"` (varsayılan: `devices` listesindekiler), `"nobody"` ya da `"everyone"` (ID'yi bilen herkes); Ayarlar → Güvenlik → “Çevrimiçi durumum”. Kendi durumunu gizleyen, başkalarınınkini görmeye devam eder. Cevap ya “açığım”dır (1 bayt) ya da hiç gelmez: listede olmamak, sınırı aşmak ve tutmayan kanıt dışarıdan aynı görünür. “Çevrimdışı” diye bir durum gösterilmez (gizleyen cihaz kapalı olandan ayırt edilemesin); cevap gelmeyen cihaz eskisi gibi görünür.
+  - **Kim soruyor:** soru, soru uç noktasından (tek kullanımlık ID) kapıya gider; soran, kalıcı ID'sini ve onun imzasını şifreli bağlantının içinde verir. İmza, sorunun çıktığı tek kullanımlık ID ile sorulan ID'nin üzerindedir: kanıt başka bir uç noktadan ya da başka bir cihaza karşı işe yaramaz (`presence::question`).
+  - **Relay ne görür:** kalıcı ID yerine tanımadığı bir ID'nin sorduğunu; sorunun geldiği IP adresini ve sorulan ID'yi yine görür, bir cihazın kendisine bağlı (yani açık) olduğunu da zaten bilir. Bunlar gizlenemez. Karşı cihazın relay adresi bulununca 15 dk hatırlanır (bulunamadıysa 5 dk): adres rehberine (n0 DNS) her soruda sorulmaz, çünkü her sorgu bu bilgisayarın hangi ID ile ilgilendiğini söyler.
+  - **Sınır:** cihaz başına dakikada 6 soru, listede olmayan cihazlar hep birlikte dakikada 60; bağlantı isteklerinin sınırından ayrı sayılır (`Security::may_see`).
+  - **Uygulama ne zaman sorar:** yalnızca ana pencere ekrandayken (tepside ya da simge durumunda değilken), ana sayfada görünen kayıtlı cihazlara (yerel ağda bulunanlar hariç: onlar zaten orada görünür), dakikada bir ve pencere öne gelince (`online_devices`, en çok 30 cihaz). Gizli modda sormaz ve cevap vermez.
+  - **Eski sürümler:** 0.9.6 ve öncesi bu ALPN'i tanımaz, bağlantıyı daha kurulurken reddeder: kimseye bir şey sorulmaz, soran taraf cevap alamamış olur. Protokol numarası ve özellik düzeyi değişmedi.
 - **Yerel ağ keşfi**: yalnızca Windows'ta “Özel” olarak işaretli ağlarda dinler ve duyurur (`lan::private_interfaces`); öyle bir ağ yokken port bile açılmaz. İnternete yalnızca başka türlü bir ağdan bağlıyken ana sayfa nedenini söyler ve Windows'un ağ ayarını açar (`Networks::only_others`, `lan-blocked`). Duyuru çok noktaya yayın grubuna ve o ağın kendi yayın adresine gider, 255.255.255.255'e gitmez. Gelen paket ancak dinlenen ağlardan birindense okunur; iki duyuru arasında en çok 256 pakete bakılır (`MAX_PACKETS`), bir adres listede en çok 4 yer tutar (`MAX_PER_ADDRESS`). Liste sayfaya saniyede en çok bir kez gider; ad sorusu yanıtlanmadan duyuru yapılmaz. Duyuruda saat yok: eski bir duyuru aynı ağda yinelenebilir, bu yalnızca cihazı “burada” gösterir, bağlantı yine anahtarın sahibine gider.
 - **IP hiçbir zaman arayüzde gösterilmez**, her yerde sadece ID görünür (kesin kural).
 - Güvenilir ID listesi yok (karar: herkes her seferinde onaylanır).
@@ -185,7 +194,7 @@ Dosya aktarımı aynı oturum uç noktasında `iroh-blobs` ALPN'i ile çalışı
 PeerDesk/
   crates/
     peerdesk-proto      # mesaj tipleri, ALPN'ler, protokol sürümü, Permissions
-    peerdesk-net        # Node (kapı + oturum uç noktaları), Session, kimlik/DPAPI, kısıtlı mod, deneme sınırı
+    peerdesk-net        # Node (kapı + oturum uç noktaları), Session, kimlik/DPAPI, kısıtlı mod, deneme sınırı, çevrimiçi durumu
     peerdesk-capture    # WGC ekran yakalama
     peerdesk-codec      # H.264 encoder: openh264 (h264.rs), Media Foundation (mf.rs), ölçekleme
     peerdesk-audio      # WASAPI loopback yakalama/çalma, Opus
@@ -213,7 +222,7 @@ PeerDesk/
 ### Uygulama iç yapısı (app/src-tauri)
 
 - `Core` tek bir aktif oturum (`Active`) tutar. Rol: `Host` (paylaşan) veya `Viewer` (izleyen).
-- Tauri komutları: `app_info`, `get_settings`, `save_settings`, `update_device`, `remove_device`, `node_info`, `start_node`, `regenerate_id`, `respond_incoming`, `connect`, `cancel_connect`, `session_info`, `show_main`, `send_pointer`, `disconnect`, `start_view`, `request_keyframe`, `set_permissions` (sadece host), `send_input`, `send_key`, `send_files`, `answer_files`, `open_downloads`, `set_incognito`, `get_history` (sayfa sayfa, en yenisi önce), `clear_history`, `open_logs`.
+- Tauri komutları: `app_info`, `get_settings`, `save_settings`, `update_device`, `remove_device`, `node_info`, `start_node`, `regenerate_id`, `respond_incoming`, `connect`, `cancel_connect`, `session_info`, `show_main`, `send_pointer`, `disconnect`, `start_view`, `request_keyframe`, `set_permissions` (sadece host), `send_input`, `send_key`, `send_files`, `answer_files`, `open_downloads`, `set_incognito`, `get_history` (sayfa sayfa, en yenisi önce), `clear_history`, `open_logs`, `online_devices`.
 - Arayüze giden olaylar: `incoming`, `incoming-cancelled`, `local-priority`, `host-busy`, `pointer-visible` (sadece pointer penceresine), `session-started` (`{role, peer, granted, requested}`), `session-ended`, `permissions`, `host-watching`, `screen-info`, `screen-stopped`, `host-stats`, `file-*` (offer, sending, accepted, progress, received, delivered, cancelled, failed), `text`, `incognito` (gizli moddaki ad ya da `null`), `history-changed`.
 - Ayarlar: `%APPDATA%\PeerDesk\settings.json` (`devices: [{id, name, last_seen, pinned}]`, sabitlenmemiş 30 kayıt tutulur; eski `contacts` alanı sabitlenmiş cihaza taşınır). Veri: `%LOCALAPPDATA%\PeerDesk`.
 - Pencereler (Vite çok sayfalı: `index.html`, `screen.html`, `bar.html`, `pointer.html`): ana pencere dekorasyonsuz, 1200x800, en az 720x520. Paylaşan taraf bağlanınca ana pencere simge durumuna küçülür (içindeki iş kalır, ana sayfada "Şu an bağlantın var" görünür) ve Rust tarafı `hostbar` penceresini (360x52, şeffaf, hep önde, görev çubuğunda yok) açar; dosya teklifinde ve bağlantı bitince ana pencere geri gelir. Pencere izinleri `capabilities/default.json` içinde (üç pencere için).

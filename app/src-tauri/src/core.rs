@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use peerdesk_net::wake::{self, WakeStore};
 use peerdesk_net::{
     IncomingSession, Node, NodeId, NodeOptions, PathKind, PortInUse, Rejected, RelayChoice,
-    SecretKey, Session, identity, sealed::Sealer,
+    SecretKey, Session, Visibility, identity, sealed::Sealer,
 };
 #[cfg(windows)]
 use peerdesk_proto::BlockedBy;
@@ -48,6 +48,9 @@ use crate::textclip::{Reading, TextState};
 /// Offers that may wait for an answer at once (downloads still running
 /// count, they stay in `incoming` until done).
 const MAX_WAITING_OFFERS: usize = 16;
+/// Devices asked at most at a time whether they are online: more than the
+/// home page ever shows.
+const MAX_ASKED: usize = 30;
 
 /// Whether an offer from the peer is worth asking the person about. The names
 /// are shown in the question, and the totals are what the download is held to.
@@ -942,21 +945,70 @@ impl Core {
         }
     }
 
-    /// Restricted mode: only devices in our list may send requests.
+    /// Restricted mode: only devices in our list may send requests. And who
+    /// may see that this device is online: nobody while incognito.
     fn apply_restricted(&self, node: &Node) {
         // Both sets come from the same device list under one lock, so the
         // allow-list and the "known" set always change together.
-        let (allowed, known) = {
+        let (allowed, known, visibility) = {
             let s = self.settings.lock().unwrap();
             let known: HashSet<_> = s
                 .devices
                 .iter()
                 .filter_map(|d| peerdesk_net::parse_node_id(&d.id).ok())
                 .collect();
-            (s.restricted.then(|| known.clone()), known)
+            (s.restricted.then(|| known.clone()), known, s.visibility())
         };
         node.security().set_allowed(allowed);
         node.security().set_known(known);
+        node.security().set_visibility(if self.is_incognito() {
+            Visibility::Nobody
+        } else {
+            visibility
+        });
+    }
+
+    /// Which of the listed devices `ids` are online and let this one know
+    /// (`peerdesk_net::presence`). `None`: nobody was asked, because there is
+    /// no main window on screen to show the answer in, no network, or this
+    /// device is incognito. Whoever keeps its own status to itself still asks.
+    pub async fn online_devices(&self, ids: Vec<String>) -> Option<Vec<String>> {
+        if self.is_incognito() {
+            return None;
+        }
+        let shown = self
+            .app
+            .get_webview_window("main")
+            .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(true));
+        if !shown {
+            return None;
+        }
+        let node = self.node.read().await.clone()?;
+        let peers: HashSet<NodeId> = {
+            let s = self.settings.lock().unwrap();
+            ids.iter()
+                .filter(|id| s.devices.iter().any(|d| d.id == **id))
+                .filter_map(|id| peerdesk_net::parse_node_id(id).ok())
+                .filter(|peer| *peer != node.id())
+                .take(MAX_ASKED)
+                .collect()
+        };
+        let asks: Vec<_> = peers
+            .into_iter()
+            .map(|peer| {
+                let node = node.clone();
+                tauri::async_runtime::spawn(async move {
+                    node.is_online(peer).await.then(|| peer.to_string())
+                })
+            })
+            .collect();
+        let mut online = Vec::new();
+        for ask in asks {
+            if let Ok(Some(id)) = ask.await {
+                online.push(id);
+            }
+        }
+        Some(online)
     }
 
     /// Settings or the device list changed: update the doorbell's allow-list.
